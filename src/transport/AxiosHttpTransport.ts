@@ -1,6 +1,15 @@
-import axios, { type AxiosInstance, type AxiosRequestConfig } from "axios";
-import type { HttpRequest, HttpResponse, HttpTransport } from "./HttpTransport";
-import { requestTimeout, tokenPriceError } from "../domain/errors";
+import axios, { type AxiosInstance, type AxiosProxyConfig, type AxiosRequestConfig } from "axios";
+import { parseHttpProxyUrl, type HttpProxy, type HttpRequest, type HttpResponse, type HttpTransport } from "./HttpTransport";
+import { proxyError, requestTimeout, tokenPriceError } from "../domain/errors";
+
+function toAxiosProxy(proxy: HttpProxy): AxiosProxyConfig {
+  return {
+    protocol: proxy.protocol,
+    host: proxy.host,
+    port: proxy.port,
+    ...(proxy.auth ? { auth: { username: proxy.auth.username, password: proxy.auth.password } } : {}),
+  };
+}
 
 export class AxiosHttpTransport implements HttpTransport {
   private readonly client: AxiosInstance;
@@ -22,18 +31,16 @@ export class AxiosHttpTransport implements HttpTransport {
     if (req.body !== undefined) config.data = req.body;
     if (req.signal !== undefined) config.signal = req.signal;
 
-    if (req.proxyUrl) {
+    if (req.proxy) {
+      config.proxy = toAxiosProxy(req.proxy);
+    } else if (req.proxyUrl) {
       try {
-        const parsed = new URL(req.proxyUrl);
-        config.proxy = {
-          protocol: parsed.protocol.replace(":", ""),
-          host: parsed.hostname,
-          port: Number(parsed.port || (parsed.protocol === "https:" ? 443 : 80)),
-          ...(parsed.username ? { auth: { username: decodeURIComponent(parsed.username), password: decodeURIComponent(parsed.password) } } : {}),
-        };
-      } catch {
-        // Invalid proxy url format
+        config.proxy = toAxiosProxy(parseHttpProxyUrl(req.proxyUrl));
+      } catch (err) {
+        throw proxyError("Invalid HTTP proxy URL.", undefined, err);
       }
+    } else if (req.proxy === null) {
+      config.proxy = false;
     }
 
     try {
@@ -53,10 +60,13 @@ export class AxiosHttpTransport implements HttpTransport {
       if (axios.isCancel(error) || req.signal?.aborted) {
         throw tokenPriceError("REQUEST_ABORTED", "HTTP request was aborted.", { cause: error });
       }
-      if (error.code === "ECONNABORTED" || error.message?.includes("timeout")) {
+      if (error.code === "ECONNABORTED" || error.code === "ETIMEDOUT" || error.message?.includes("timeout")) {
         throw requestTimeout(`HTTP request timed out after ${req.timeoutMs ?? 30_000}ms.`);
       }
-      throw tokenPriceError("PROVIDER_UNAVAILABLE", error.message || "Network request failed.", { cause: error });
+      throw tokenPriceError("PROVIDER_UNAVAILABLE", error.message || "Network request failed.", {
+        retryable: true,
+        cause: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 }

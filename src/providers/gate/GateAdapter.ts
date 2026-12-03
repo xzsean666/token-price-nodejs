@@ -1,4 +1,4 @@
-import { AxiosHttpTransport } from "../../transport/AxiosHttpTransport";
+import { createDefaultHttpTransport } from "../../transport/defaultTransport";
 import { parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
 import { TokenPriceError } from "../../domain/errors";
 import type { TokenPriceProviderResult } from "../../domain/priceModels";
@@ -27,7 +27,7 @@ export class GateAdapter implements TokenPriceProviderAdapter {
   private nextEndpointIndex = 0;
 
   constructor(options: GateAdapterOptions = {}) {
-    this.transport = options.transport ?? new AxiosHttpTransport();
+    this.transport = options.transport ?? createDefaultHttpTransport();
     const envEndpoints = (typeof process !== "undefined" && process.env?.GATE_API_BASE_URLS?.trim() || "")
       .split(",")
       .map((value) => value.trim().replace(/\/$/, ""))

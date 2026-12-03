@@ -10,49 +10,13 @@ export async function decompressGzip(data: Uint8Array | ArrayBuffer): Promise<Ui
   const bytes = data instanceof Uint8Array ? data : new Uint8Array(data);
   if (typeof DecompressionStream !== "undefined") {
     try {
-      const ds = new DecompressionStream("gzip");
-      const writer = ds.writable.getWriter();
-      writer.write(bytes as any);
-      writer.close();
-
-      const reader = ds.readable.getReader();
-      const chunks: Uint8Array[] = [];
-      let totalLength = 0;
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        totalLength += value.byteLength;
-        if (totalLength > MAX_DECOMPRESSED_BYTES) {
-          throw tokenPriceError("INVALID_PROVIDER_RESPONSE", "Decompressed archive exceeds maximum allowed size.");
-        }
-        chunks.push(value);
-      }
-      const result = new Uint8Array(totalLength);
-      let offset = 0;
-      for (const chunk of chunks) {
-        result.set(chunk, offset);
-        offset += chunk.byteLength;
-      }
-      return result;
+      return await runDecompressionStream("gzip", bytes);
     } catch (error: any) {
       if (error?.code === "INVALID_PROVIDER_RESPONSE") throw error;
       // Continue to node:zlib fallback
     }
   }
-
-  // Node.js fallback via dynamic import of node:zlib
-  try {
-    const zlib = await import("node:zlib");
-    return new Promise<Uint8Array>((resolve, reject) => {
-      zlib.gunzip(bytes, { maxOutputLength: MAX_DECOMPRESSED_BYTES }, (err, result) => {
-        if (err) reject(tokenPriceError("PROVIDER_UNAVAILABLE", "Failed to gunzip archive.", { cause: err }));
-        else resolve(new Uint8Array(result.buffer, result.byteOffset, result.byteLength));
-      });
-    });
-  } catch (error: any) {
-    if (error?.code === "INVALID_PROVIDER_RESPONSE") throw error;
-    throw tokenPriceError("UNSUPPORTED_OPERATION", "Gzip decompression is not supported in this environment.", { cause: error });
-  }
+  return decompressWithNodeZlib("gunzip", bytes);
 }
 
 /**
@@ -69,7 +33,7 @@ export async function decompressZipSingleFile(data: Uint8Array | ArrayBuffer): P
   }
 
   const compressionMethod = view.getUint16(8, true);
-  let compressedSize = view.getUint32(18, true);
+  const compressedSize = view.getUint32(18, true);
   const uncompressedSize = view.getUint32(22, true);
   const fileNameLen = view.getUint16(26, true);
   const extraFieldLen = view.getUint16(28, true);
@@ -85,9 +49,13 @@ export async function decompressZipSingleFile(data: Uint8Array | ArrayBuffer): P
 
   // If compression method is 0 (stored uncompressed)
   if (compressionMethod === 0) {
-    const end = compressedSize > 0 ? dataOffset + compressedSize : dataOffset + uncompressedSize;
-    if (end - dataOffset > MAX_DECOMPRESSED_BYTES) {
+    const entryLength = compressedSize > 0 ? compressedSize : uncompressedSize;
+    if (entryLength > MAX_DECOMPRESSED_BYTES) {
       throw tokenPriceError("INVALID_PROVIDER_RESPONSE", "Uncompressed ZIP entry exceeds maximum allowed size.");
+    }
+    const end = dataOffset + entryLength;
+    if (end > bytes.length) {
+      throw tokenPriceError("PROVIDER_UNAVAILABLE", "ZIP archive corrupt: stored entry exceeds buffer length.");
     }
     return bytes.subarray(dataOffset, end);
   }
@@ -96,6 +64,9 @@ export async function decompressZipSingleFile(data: Uint8Array | ArrayBuffer): P
   if (compressionMethod === 8) {
     let compressedData: Uint8Array;
     if (compressedSize > 0) {
+      if (dataOffset + compressedSize > bytes.length) {
+        throw tokenPriceError("PROVIDER_UNAVAILABLE", "ZIP archive corrupt: compressed entry exceeds buffer length.");
+      }
       compressedData = bytes.subarray(dataOffset, dataOffset + compressedSize);
     } else {
       // Search backward for End of Central Directory signature: 0x06054b50
@@ -124,50 +95,86 @@ export async function decompressZipSingleFile(data: Uint8Array | ArrayBuffer): P
 
     if (typeof DecompressionStream !== "undefined") {
       try {
-        const ds = new DecompressionStream("deflate-raw");
-        const writer = ds.writable.getWriter();
-        writer.write(compressedData as any);
-        writer.close();
-
-        const reader = ds.readable.getReader();
-        const chunks: Uint8Array[] = [];
-        let totalLength = 0;
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          totalLength += value.byteLength;
-          if (totalLength > MAX_DECOMPRESSED_BYTES) {
-            throw tokenPriceError("INVALID_PROVIDER_RESPONSE", "Decompressed ZIP entry exceeds maximum allowed size.");
-          }
-          chunks.push(value);
-        }
-        const result = new Uint8Array(totalLength);
-        let offset = 0;
-        for (const chunk of chunks) {
-          result.set(chunk, offset);
-          offset += chunk.byteLength;
-        }
-        return result;
+        return await runDecompressionStream("deflate-raw", compressedData);
       } catch (error: any) {
         if (error?.code === "INVALID_PROVIDER_RESPONSE") throw error;
         // Continue to node:zlib fallback
       }
     }
 
-    // Node.js fallback via dynamic import of node:zlib
-    try {
-      const zlib = await import("node:zlib");
-      return new Promise<Uint8Array>((resolve, reject) => {
-        zlib.inflateRaw(compressedData, { maxOutputLength: MAX_DECOMPRESSED_BYTES }, (err, result) => {
-          if (err) reject(tokenPriceError("PROVIDER_UNAVAILABLE", "Failed to inflate raw zip entry.", { cause: err }));
-          else resolve(new Uint8Array(result.buffer, result.byteOffset, result.byteLength));
-        });
-      });
-    } catch (error: any) {
-      if (error?.code === "INVALID_PROVIDER_RESPONSE") throw error;
-      throw tokenPriceError("UNSUPPORTED_OPERATION", "Deflate decompression is not supported in this environment.", { cause: error });
-    }
+    return decompressWithNodeZlib("inflateRaw", compressedData);
   }
 
   throw tokenPriceError("UNSUPPORTED_OPERATION", `Unsupported ZIP compression method: ${compressionMethod}`);
+}
+
+async function runDecompressionStream(format: "gzip" | "deflate-raw", bytes: Uint8Array): Promise<Uint8Array> {
+  const ds = new DecompressionStream(format);
+  const writer = ds.writable.getWriter();
+  const reader = ds.readable.getReader();
+
+  let writeError: unknown = null;
+  const writePromise = (async () => {
+    try {
+      await writer.write(bytes as any);
+      await writer.close();
+    } catch (err) {
+      writeError = err;
+    }
+  })();
+
+  const chunks: Uint8Array[] = [];
+  let totalLength = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalLength += value.byteLength;
+      if (totalLength > MAX_DECOMPRESSED_BYTES) {
+        await reader.cancel("Decompressed size limit exceeded").catch(() => undefined);
+        await ds.writable.abort("Decompressed size limit exceeded").catch(() => undefined);
+        throw tokenPriceError("INVALID_PROVIDER_RESPONSE", "Decompressed archive exceeds maximum allowed size.");
+      }
+      chunks.push(value);
+    }
+  } finally {
+    await writePromise;
+  }
+
+  if (writeError !== null) {
+    throw writeError;
+  }
+
+  const result = new Uint8Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    result.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return result;
+}
+
+async function decompressWithNodeZlib(kind: "gunzip" | "inflateRaw", bytes: Uint8Array): Promise<Uint8Array> {
+  try {
+    const zlibModule = "node:zlib";
+    const zlib = await import(/* @vite-ignore */ zlibModule);
+    const fn = kind === "gunzip" ? zlib.gunzip : zlib.inflateRaw;
+    return await new Promise<Uint8Array>((resolve, reject) => {
+      fn(bytes, { maxOutputLength: MAX_DECOMPRESSED_BYTES }, (err: any, result: Uint8Array) => {
+        if (err) {
+          if (err?.code === "ERR_BUFFER_TOO_LARGE" || err?.message?.includes("maxOutputLength")) {
+            reject(tokenPriceError("INVALID_PROVIDER_RESPONSE", "Decompressed archive exceeds maximum allowed size.", { cause: err }));
+          } else {
+            reject(tokenPriceError("PROVIDER_UNAVAILABLE", `Failed to ${kind} archive.`, { cause: err }));
+          }
+        } else {
+          resolve(new Uint8Array(result.buffer, result.byteOffset, result.byteLength));
+        }
+      });
+    });
+  } catch (error: any) {
+    if (error?.code === "INVALID_PROVIDER_RESPONSE" || error?.code === "PROVIDER_UNAVAILABLE") throw error;
+    throw tokenPriceError("UNSUPPORTED_OPERATION", "Archive decompression is not supported in this environment.", { cause: error });
+  }
 }

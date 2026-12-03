@@ -1,5 +1,5 @@
 import type { HttpTransport } from "../transport/HttpTransport";
-import { AxiosHttpTransport } from "../transport/AxiosHttpTransport";
+import { createDefaultHttpTransport } from "../transport/defaultTransport";
 import type { PriceStorage } from "../storage/PriceStorage";
 import { createPriceStorage, type CreatePriceStorageOptions } from "../storage/createPriceStorage";
 import type { TokenPriceProviderAdapter } from "../providers/TokenPriceProviderAdapter";
@@ -37,6 +37,13 @@ export interface TokenPriceClientOptions {
   readonly timeoutMs?: number | undefined;
   readonly taskQueue?: TaskQueue | undefined;
   readonly maxConcurrency?: number | undefined;
+  readonly binanceBaseUrl?: string | undefined;
+  readonly gateBaseUrl?: string | undefined;
+  readonly binanceArchiveBaseUrl?: string | undefined;
+  readonly gateArchiveBaseUrl?: string | undefined;
+  readonly allowInsecureHttp?: boolean | undefined;
+  readonly supportNegativeTtlMs?: number | undefined;
+  readonly archiveTtlMs?: number | undefined;
 }
 
 export class TokenPriceClient {
@@ -55,7 +62,7 @@ export class TokenPriceClient {
   private readonly tokenAliases: Readonly<Record<string, string>>;
 
   constructor(options: TokenPriceClientOptions = {}) {
-    const transport = options.transport ?? new AxiosHttpTransport();
+    const transport = options.transport ?? createDefaultHttpTransport();
     this.tokenAliases = options.tokenAliases ?? {};
     this.taskQueue =
       options.taskQueue ??
@@ -69,8 +76,16 @@ export class TokenPriceClient {
     }
 
     // 2. Adapters
-    this.binanceAdapter = new BinanceAdapter({ transport });
-    this.gateAdapter = new GateAdapter({ transport });
+    this.binanceAdapter = new BinanceAdapter({
+      transport,
+      baseUrl: options.binanceBaseUrl,
+      allowInsecureHttp: options.allowInsecureHttp,
+    });
+    this.gateAdapter = new GateAdapter({
+      transport,
+      baseUrl: options.gateBaseUrl,
+      allowInsecureHttp: options.allowInsecureHttp,
+    });
     const okxAdapter = new OkxAdapter({ transport });
     const coinbaseAdapter = new CoinbaseAdapter({ transport });
     const geckoAdapter = new GeckoTerminalAdapter({ transport });
@@ -97,19 +112,36 @@ export class TokenPriceClient {
 
     // 4. Token support & klines
     this.tokenSupportStore = new TokenSupportStore(this.storage);
-    this.tokenSupportService = new TokenSupportService(this.tokenSupportStore, { transport });
+    this.tokenSupportService = new TokenSupportService(this.tokenSupportStore, {
+      transport,
+      binanceBaseUrl: options.binanceBaseUrl,
+      gateBaseUrl: options.gateBaseUrl,
+      allowInsecureHttp: options.allowInsecureHttp,
+      negativeTtlMs: options.supportNegativeTtlMs,
+    });
     this.klineArchiveManager = new KlineArchiveManager({
       cacheDir: options.cacheDir,
+      ttlMs: options.archiveTtlMs,
       storage: this.storage,
       transport,
       taskQueue: this.taskQueue,
+      binanceArchiveBaseUrl: options.binanceArchiveBaseUrl,
+      gateArchiveBaseUrl: options.gateArchiveBaseUrl,
+      allowInsecureHttp: options.allowInsecureHttp,
     });
     this.unifiedKlineService = new UnifiedKlineService(
       this.tokenSupportService,
       this.klineArchiveManager,
       this.binanceAdapter,
       this.gateAdapter,
-      { transport, taskQueue: this.taskQueue, storage: this.storage },
+      {
+        transport,
+        taskQueue: this.taskQueue,
+        storage: this.storage,
+        binanceBaseUrl: options.binanceBaseUrl,
+        gateBaseUrl: options.gateBaseUrl,
+        allowInsecureHttp: options.allowInsecureHttp,
+      },
     );
 
     // 5. Price sync

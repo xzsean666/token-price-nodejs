@@ -6,15 +6,19 @@ import type { BinanceAdapter } from "../providers/binance/BinanceAdapter";
 import type { GateAdapter } from "../providers/gate/GateAdapter";
 import { TokenPriceError } from "../domain/errors";
 import { fetchBinanceFiveMinuteKlines } from "../providers/binance/binanceFiveMinute";
-import type { HttpTransport } from "../transport/HttpTransport";
-import { AxiosHttpTransport } from "../transport/AxiosHttpTransport";
+import { normalizeApprovedBaseUrl, type HttpTransport } from "../transport/HttpTransport";
+import { createDefaultHttpTransport } from "../transport/defaultTransport";
 import type { PriceStorage } from "../storage/PriceStorage";
 import { TaskQueue, globalTaskQueue } from "./TaskQueue";
+
+const ONE_DAY_MS = 24 * 3600 * 1000;
+const THIRTY_DAYS_MS = 30 * ONE_DAY_MS;
 
 export interface UnifiedKlineServiceOptions {
   readonly transport?: HttpTransport | undefined;
   readonly gateBaseUrl?: string | undefined;
   readonly binanceBaseUrl?: string | undefined;
+  readonly allowInsecureHttp?: boolean | undefined;
   readonly taskQueue?: TaskQueue | undefined;
   readonly storage?: PriceStorage | undefined;
 }
@@ -23,6 +27,7 @@ export class UnifiedKlineService {
   private readonly transport: HttpTransport;
   private readonly gateBaseUrl: string;
   private readonly binanceBaseUrl: string;
+  private readonly hasCustomBinanceBaseUrl: boolean;
   private readonly taskQueue: TaskQueue;
   private readonly storage: PriceStorage | null;
   private readonly recentBinaryCache = new Map<string, { binary: Uint8Array; expiresAt: number }>();
@@ -30,13 +35,23 @@ export class UnifiedKlineService {
   constructor(
     private readonly tokenSupport: TokenSupportService,
     private readonly archiveManager: KlineArchiveManager,
-    private readonly binanceAdapter: any = null,
-    private readonly gateAdapter: any = null,
+    private readonly binanceAdapter: BinanceAdapter | null = null,
+    private readonly gateAdapter: GateAdapter | null = null,
     options: UnifiedKlineServiceOptions = {},
   ) {
-    this.transport = options.transport ?? new AxiosHttpTransport();
-    this.gateBaseUrl = (options.gateBaseUrl ?? "https://api.gateio.ws").replace(/\/$/, "");
-    this.binanceBaseUrl = (options.binanceBaseUrl ?? "https://api.binance.com").replace(/\/$/, "");
+    this.transport = options.transport ?? createDefaultHttpTransport();
+    const allowInsecure = options.allowInsecureHttp ?? false;
+    this.hasCustomBinanceBaseUrl = options.binanceBaseUrl !== undefined;
+    this.gateBaseUrl = normalizeApprovedBaseUrl(
+      options.gateBaseUrl ?? "https://api.gateio.ws",
+      allowInsecure,
+      "Gate",
+    );
+    this.binanceBaseUrl = normalizeApprovedBaseUrl(
+      options.binanceBaseUrl ?? "https://api.binance.com",
+      allowInsecure,
+      "Binance",
+    );
     this.taskQueue = options.taskQueue ?? globalTaskQueue;
     this.storage = options.storage ?? null;
   }
@@ -44,7 +59,7 @@ export class UnifiedKlineService {
   /**
    * Fetches kline data prioritizing Binance first, then Gate.
    * Data older than 1 natural month is fetched via archive packages (.bin cached).
-   * Data within the current natural month is fetched via REST API.
+   * Data within the current natural month is fetched via REST API (reusing cached past days).
    */
   async getKlines(request: NormalizedKlineRequest): Promise<KlineResult> {
     const provider = await this.resolveProvider(request.baseSymbol, request.signal);
@@ -70,8 +85,8 @@ export class UnifiedKlineService {
 
   /**
    * Directly extracts a single price point near targetMs looking back from formatted Kline data.
-   * If targetMs is in a historical natural month, queries KlineArchiveManager via O(log N) binary search on .bin buffer.
-   * If in the current month, fetches recent Klines, encodes to binary, and performs binary search.
+   * If targetMs is in a historical natural month, checks cached daily fragments (within 30 days) or queries KlineArchiveManager.
+   * If in the current month (or recent archive fallback), fetches recent Klines, encodes to binary, and performs binary search.
    */
   async getPointAt(
     baseSymbol: string,
@@ -93,10 +108,40 @@ export class UnifiedKlineService {
         provider = "binance";
       }
     }
+
     const now = new Date();
     const currentMonthStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0);
+    const cleanSymbol = baseSymbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
+    const marketSymbol = provider === "binance" ? `${cleanSymbol}USDT` : `${cleanSymbol}_USDT`;
+    const dayStartMs = Math.floor(targetMs / ONE_DAY_MS) * ONE_DAY_MS;
+    const effectiveMaxDist = maxDistanceMs ?? 5 * 60 * 1000;
 
     if (targetMs < currentMonthStartMs) {
+      // For recent dates within 30 days, check locally cached daily binary first to avoid unnecessary network calls
+      // when the previous month's monthly archive has not yet been published.
+      const isRecentFallbackWindow = targetMs >= Date.now() - THIRTY_DAYS_MS;
+      if (isRecentFallbackWindow) {
+        const cachedDaily = await this.readCachedDayBinary(provider, cleanSymbol, interval, dayStartMs);
+        if (cachedDaily) {
+          let pt = KlineBinaryCodec.findPointAt(cachedDaily, targetMs, direction, maxDistanceMs);
+          if (!pt && (direction === "before" || direction === "nearest") && targetMs - dayStartMs <= effectiveMaxDist) {
+            pt = await this.findInPreviousDayOrArchive(
+              provider,
+              baseSymbol,
+              cleanSymbol,
+              marketSymbol,
+              interval,
+              dayStartMs,
+              targetMs,
+              maxDistanceMs,
+              currentMonthStartMs,
+              signal,
+            );
+          }
+          if (pt) return { point: pt, provider };
+        }
+      }
+
       try {
         const point = await this.archiveManager.getPointAt(
           provider,
@@ -111,152 +156,193 @@ export class UnifiedKlineService {
           return { point, provider };
         }
       } catch (err) {
-        // If targetMs is within recent 30 days, the monthly archive might not yet be published
-        // by the exchange (e.g. early days of a new month). Fall back to REST API below.
-        const thirtyDaysAgo = Date.now() - 30 * 24 * 3600 * 1000;
-        if (targetMs < thirtyDaysAgo) {
+        if (!isRecentFallbackWindow) {
           throw err;
         }
       }
-    }
 
-    // Recent range in current natural month (or recent month fallback if archive is not yet published)
-    const cleanSymbol = baseSymbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
-    const marketSymbol = provider === "binance" ? `${cleanSymbol}USDT` : `${cleanSymbol}_USDT`;
-
-    const ONE_DAY_MS = 24 * 3600 * 1000;
-    const dayStartMs = Math.floor(targetMs / ONE_DAY_MS) * ONE_DAY_MS;
-    const isPastDay = dayStartMs + ONE_DAY_MS <= Date.now();
-    const dayDate = new Date(dayStartMs).toISOString().slice(0, 10);
-    const dailyKey = `daily/${provider}/${cleanSymbol}/${interval}/${dayDate}`;
-    const queueKey = `recent:${provider}:${cleanSymbol}:${interval}:${dayStartMs}`;
-
-    // 1. Fast path: check in-memory recent binary cache
-    let binary: Uint8Array | null = null;
-    const cached = this.recentBinaryCache.get(queueKey);
-    if (cached && cached.expiresAt > Date.now()) {
-      binary = cached.binary;
-    }
-
-    // 2. Storage path: check persistent daily archive in storage (SQLite / IndexedDB)
-    if (!binary && this.storage) {
-      try {
-        const stored = await this.storage.archiveCache.getArchive(dailyKey);
-        if (stored) {
-          binary = stored;
-          this.recentBinaryCache.set(queueKey, {
-            binary: stored,
-            expiresAt: Date.now() + (isPastDay ? 3600_000 : 60_000),
-          });
-        }
-      } catch {
-        // Ignore
+      if (!isRecentFallbackWindow) {
+        return { point: null, provider };
       }
     }
 
-    if (!binary) {
-      binary = await this.taskQueue.enqueue(queueKey, async () => {
-        // Re-check after acquiring lock/slot
-        const recheck = this.recentBinaryCache.get(queueKey);
-        if (recheck && recheck.expiresAt > Date.now()) {
-          return recheck.binary;
-        }
-
-        if (this.storage) {
-          try {
-            const recheckStored = await this.storage.archiveCache.getArchive(dailyKey);
-            if (recheckStored) {
-              this.recentBinaryCache.set(queueKey, {
-                binary: recheckStored,
-                expiresAt: Date.now() + (isPastDay ? 3600_000 : 60_000),
-              });
-              return recheckStored;
-            }
-          } catch {
-            // Ignore
-          }
-        }
-
-        const startMs = dayStartMs;
-        const endMs = Math.min(Date.now(), dayStartMs + ONE_DAY_MS);
-
-        const recentPoints =
-          provider === "binance"
-            ? await this.fetchRecentBinance(marketSymbol, interval as any, startMs, endMs, signal)
-            : await this.fetchRecentGate(marketSymbol, interval, startMs, endMs, signal);
-
-        const encoded = KlineBinaryCodec.encode(recentPoints);
-
-        // If this day is completed (past day), persist to SQLite daily archive cache!
-        if (isPastDay && this.storage) {
-          try {
-            await this.storage.archiveCache.setArchive(dailyKey, encoded);
-          } catch {
-            // Ignore storage errors
-          }
-        }
-
-        // TTL: 60s for today, 1 hour for past days of current month
-        const ttlMs = isPastDay ? 3600_000 : 60_000;
-        this.recentBinaryCache.set(queueKey, {
-          binary: encoded,
-          expiresAt: Date.now() + ttlMs,
-        });
-
-        // Keep at most 200 day-buffers in memory (~1 MB total)
-        if (this.recentBinaryCache.size > 200) {
-          const firstKey = this.recentBinaryCache.keys().next().value;
-          if (firstKey) this.recentBinaryCache.delete(firstKey);
-        }
-
-        return encoded;
-      });
-    }
-
+    // Recent range in current natural month (or recent 30-day fallback if archive is not yet published)
+    const binary = await this.getOrFetchDayBinary(provider, cleanSymbol, marketSymbol, interval, dayStartMs, signal);
     let point = KlineBinaryCodec.findPointAt(binary, targetMs, direction, maxDistanceMs);
 
-    // If not found in current day and target is near boundary, check previous boundary
+    // If not found in current day and target is near the start of day, check previous day / previous month boundary
     if (!point && (direction === "before" || direction === "nearest")) {
-      const distFromStart = targetMs - currentMonthStartMs;
-      const effectiveMaxDist = maxDistanceMs ?? 5 * 60 * 1000;
-      if (distFromStart >= 0 && distFromStart <= effectiveMaxDist) {
-        try {
-          point = await this.archiveManager.getPointAt(
-            provider,
-            baseSymbol,
-            interval,
-            targetMs,
-            "before",
-            maxDistanceMs,
-            signal,
-          );
-        } catch {
-          // Ignore
-        }
-      } else {
-        const distFromDayStart = targetMs - dayStartMs;
-        if (distFromDayStart >= 0 && distFromDayStart <= effectiveMaxDist && dayStartMs > currentMonthStartMs) {
-          try {
-            const prevRes = await this.getPointAt(
-              baseSymbol,
-              interval,
-              dayStartMs - 1,
-              "before",
-              maxDistanceMs,
-              provider,
-              signal,
-            );
-            if (prevRes.point) {
-              point = prevRes.point;
-            }
-          } catch {
-            // Ignore
-          }
-        }
+      const distFromDayStart = targetMs - dayStartMs;
+      if (distFromDayStart >= 0 && distFromDayStart <= effectiveMaxDist) {
+        point = await this.findInPreviousDayOrArchive(
+          provider,
+          baseSymbol,
+          cleanSymbol,
+          marketSymbol,
+          interval,
+          dayStartMs,
+          targetMs,
+          maxDistanceMs,
+          currentMonthStartMs,
+          signal,
+        );
       }
     }
 
     return { point, provider };
+  }
+
+  private async findInPreviousDayOrArchive(
+    provider: "binance" | "gate",
+    baseSymbol: string,
+    cleanSymbol: string,
+    marketSymbol: string,
+    interval: string,
+    dayStartMs: number,
+    targetMs: number,
+    maxDistanceMs: number | undefined,
+    currentMonthStartMs: number,
+    signal?: AbortSignal,
+  ): Promise<KlinePoint | null> {
+    const prevDayStartMs = dayStartMs - ONE_DAY_MS;
+    if (prevDayStartMs < 0) return null;
+
+    // 1. Always check local daily cache for the previous day first (handles Day-1 crossing into unsealed previous month)
+    const cachedPrevDaily = await this.readCachedDayBinary(provider, cleanSymbol, interval, prevDayStartMs);
+    if (cachedPrevDaily) {
+      const pt = KlineBinaryCodec.findPointAt(cachedPrevDaily, targetMs, "before", maxDistanceMs);
+      if (pt) return pt;
+    }
+
+    // 2. If crossing into an earlier calendar month, consult monthly archive manager
+    if (dayStartMs <= currentMonthStartMs) {
+      try {
+        const archivePt = await this.archiveManager.getPointAt(
+          provider,
+          baseSymbol,
+          interval,
+          targetMs,
+          "before",
+          maxDistanceMs,
+          signal,
+        );
+        if (archivePt) return archivePt;
+      } catch {
+        // Monthly archive might not be published yet; fall through to REST daily fetch if recent
+      }
+    }
+
+    // 3. Fall back to REST daily fetch (for current month or recent <30d unsealed previous month)
+    if (prevDayStartMs >= Date.now() - THIRTY_DAYS_MS) {
+      try {
+        const prevBinary = await this.getOrFetchDayBinary(
+          provider,
+          cleanSymbol,
+          marketSymbol,
+          interval,
+          prevDayStartMs,
+          signal,
+        );
+        return KlineBinaryCodec.findPointAt(prevBinary, targetMs, "before", maxDistanceMs);
+      } catch {
+        return null;
+      }
+    }
+
+    return null;
+  }
+
+  private getDayKeys(
+    provider: "binance" | "gate",
+    cleanSymbol: string,
+    interval: string,
+    dayStartMs: number,
+  ): { dailyKey: string; queueKey: string; isPastDay: boolean } {
+    const isPastDay = dayStartMs + ONE_DAY_MS <= Date.now();
+    const dayDate = new Date(dayStartMs).toISOString().slice(0, 10);
+    return {
+      dailyKey: `daily/${provider}/${cleanSymbol}/${interval}/${dayDate}`,
+      queueKey: `recent:${provider}:${cleanSymbol}:${interval}:${dayStartMs}`,
+      isPastDay,
+    };
+  }
+
+  private setRecentMemoryCache(queueKey: string, binary: Uint8Array, isPastDay: boolean): void {
+    const ttlMs = isPastDay ? 3600_000 : 60_000;
+    this.recentBinaryCache.set(queueKey, {
+      binary,
+      expiresAt: Date.now() + ttlMs,
+    });
+    // Keep at most 200 day-buffers in memory (~1 MB total)
+    if (this.recentBinaryCache.size > 200) {
+      const firstKey = this.recentBinaryCache.keys().next().value;
+      if (firstKey) this.recentBinaryCache.delete(firstKey);
+    }
+  }
+
+  private async readCachedDayBinary(
+    provider: "binance" | "gate",
+    cleanSymbol: string,
+    interval: string,
+    dayStartMs: number,
+  ): Promise<Uint8Array | null> {
+    const { dailyKey, queueKey, isPastDay } = this.getDayKeys(provider, cleanSymbol, interval, dayStartMs);
+    const cached = this.recentBinaryCache.get(queueKey);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.binary;
+    }
+    if (this.storage) {
+      try {
+        const stored = await this.storage.archiveCache.getArchive(dailyKey);
+        if (stored) {
+          this.setRecentMemoryCache(queueKey, stored, isPastDay);
+          return stored;
+        }
+      } catch {
+        // Ignore storage read errors
+      }
+    }
+    return null;
+  }
+
+  private async getOrFetchDayBinary(
+    provider: "binance" | "gate",
+    cleanSymbol: string,
+    marketSymbol: string,
+    interval: string,
+    dayStartMs: number,
+    signal?: AbortSignal,
+  ): Promise<Uint8Array> {
+    const existing = await this.readCachedDayBinary(provider, cleanSymbol, interval, dayStartMs);
+    if (existing) return existing;
+
+    const { dailyKey, queueKey, isPastDay } = this.getDayKeys(provider, cleanSymbol, interval, dayStartMs);
+
+    return this.taskQueue.enqueue(queueKey, async () => {
+      const recheck = await this.readCachedDayBinary(provider, cleanSymbol, interval, dayStartMs);
+      if (recheck) return recheck;
+
+      const startMs = dayStartMs;
+      const endMs = Math.min(Date.now(), dayStartMs + ONE_DAY_MS);
+
+      const recentPoints =
+        provider === "binance"
+          ? await this.fetchRecentBinance(marketSymbol, interval as any, startMs, endMs, signal)
+          : await this.fetchRecentGate(marketSymbol, interval, startMs, endMs, signal);
+
+      const encoded = KlineBinaryCodec.encode(recentPoints);
+
+      if (isPastDay && this.storage) {
+        try {
+          await this.storage.archiveCache.setArchive(dailyKey, encoded);
+        } catch {
+          // Ignore storage errors
+        }
+      }
+
+      this.setRecentMemoryCache(queueKey, encoded, isPastDay);
+      return encoded;
+    });
   }
 
   /**
@@ -283,46 +369,49 @@ export class UnifiedKlineService {
     request: NormalizedKlineRequest,
   ): Promise<KlinePoint[]> {
     const now = new Date();
-    // Start of the current natural month in UTC
     const currentMonthStartMs = Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1, 0, 0, 0, 0);
 
     const pointsMap = new Map<number, KlinePoint>();
 
-    // 1. Archive portion: any range before the current natural month
+    // 1. Archive portion: any range before the current natural month (fetched concurrently via TaskQueue)
     if (request.startMs < currentMonthStartMs) {
       const archiveEndMs = Math.min(request.endMs, currentMonthStartMs);
       const months = getOverlappingCalendarMonths(request.startMs, archiveEndMs);
 
-      for (const [year, month] of months) {
-        if (request.signal?.aborted) break;
-        try {
-          const monthPoints = await this.archiveManager.getMonthlyKlines(
-            provider,
-            baseSymbol,
-            request.interval,
-            year,
-            month,
-            request.startMs,
-            archiveEndMs,
-            request.signal,
-          );
-          for (const p of monthPoints) {
-            pointsMap.set(p.timestamp, p);
-          }
-        } catch (err) {
-          const thirtyDaysAgo = Date.now() - 30 * 24 * 3600 * 1000;
-          if (archiveEndMs >= thirtyDaysAgo) {
-            const fallbackStart = Math.max(request.startMs, thirtyDaysAgo);
-            const fallbackPoints =
-              provider === "binance"
-                ? await this.fetchRecentBinance(marketSymbol, request.interval, fallbackStart, archiveEndMs, request.signal)
-                : await this.fetchRecentGate(marketSymbol, request.interval, fallbackStart, archiveEndMs, request.signal);
-            for (const p of fallbackPoints) {
-              pointsMap.set(p.timestamp, p);
+      const monthResults = await Promise.all(
+        months.map(async ([year, month]) => {
+          if (request.signal?.aborted) return [];
+          try {
+            return await this.archiveManager.getMonthlyKlines(
+              provider,
+              baseSymbol,
+              request.interval,
+              year,
+              month,
+              request.startMs,
+              archiveEndMs,
+              request.signal,
+            );
+          } catch (err) {
+            const thirtyDaysAgo = Date.now() - THIRTY_DAYS_MS;
+            if (archiveEndMs >= thirtyDaysAgo) {
+              const monthStartMs = Date.UTC(year, month - 1, 1, 0, 0, 0, 0);
+              const nextMonthStartMs = Date.UTC(year, month, 1, 0, 0, 0, 0);
+              const fallbackStart = Math.max(request.startMs, monthStartMs, thirtyDaysAgo);
+              const fallbackEnd = Math.min(archiveEndMs, nextMonthStartMs);
+              if (fallbackStart >= fallbackEnd) return [];
+              return provider === "binance"
+                ? await this.fetchRecentBinance(marketSymbol, request.interval, fallbackStart, fallbackEnd, request.signal)
+                : await this.fetchRecentGate(marketSymbol, request.interval, fallbackStart, fallbackEnd, request.signal);
             }
-          } else {
             throw err;
           }
+        }),
+      );
+
+      for (const monthPoints of monthResults) {
+        for (const p of monthPoints) {
+          pointsMap.set(p.timestamp, p);
         }
       }
     }
@@ -330,41 +419,65 @@ export class UnifiedKlineService {
     // 2. Recent REST API portion: any range in the current natural month
     if (request.endMs > currentMonthStartMs) {
       const recentStartMs = Math.max(request.startMs, currentMonthStartMs);
-      const queueKey = `klines:${provider}:${marketSymbol}:${request.interval}:${recentStartMs}:${request.endMs}`;
-      const recentPoints = await this.taskQueue.enqueue(queueKey, async () => {
-        return provider === "binance"
-          ? await this.fetchRecentBinance(marketSymbol, request.interval, recentStartMs, request.endMs, request.signal)
-          : await this.fetchRecentGate(marketSymbol, request.interval, recentStartMs, request.endMs, request.signal);
-      });
+      const cleanSymbol = baseSymbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
+      const nowMs = Date.now();
+      let fetchFromMs = recentStartMs;
 
-      for (const p of recentPoints) {
-        pointsMap.set(p.timestamp, p);
-      }
-
-      // Persist completed past days into SQLite daily archive
-      if (this.storage && recentPoints.length > 0) {
-        const ONE_DAY_MS = 24 * 3600 * 1000;
-        const nowMs = Date.now();
-        const cleanSymbol = baseSymbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
-        const dayBuckets = new Map<string, KlinePoint[]>();
-
-        for (const p of recentPoints) {
-          const dStart = Math.floor(p.timestamp / ONE_DAY_MS) * ONE_DAY_MS;
-          if (dStart + ONE_DAY_MS <= nowMs) {
-            const dayDate = new Date(dStart).toISOString().slice(0, 10);
-            const list = dayBuckets.get(dayDate);
-            if (list) {
-              list.push(p);
-            } else {
-              dayBuckets.set(dayDate, [p]);
+      // Reuse already-cached closed past days at the prefix of the recent range
+      if (this.storage) {
+        let dayCursor = Math.floor(recentStartMs / ONE_DAY_MS) * ONE_DAY_MS;
+        while (dayCursor + ONE_DAY_MS <= Math.min(request.endMs, nowMs)) {
+          const dayDate = new Date(dayCursor).toISOString().slice(0, 10);
+          const dailyKey = `daily/${provider}/${cleanSymbol}/${request.interval}/${dayDate}`;
+          try {
+            const cached = await this.storage.archiveCache.getArchive(dailyKey);
+            if (!cached) break;
+            const decoded = KlineBinaryCodec.decode(cached, recentStartMs, request.endMs);
+            for (const p of decoded) {
+              pointsMap.set(p.timestamp, p);
             }
+            dayCursor += ONE_DAY_MS;
+            fetchFromMs = Math.max(fetchFromMs, dayCursor);
+          } catch {
+            break;
           }
         }
+      }
 
-        for (const [dayDate, pts] of dayBuckets.entries()) {
-          const dailyKey = `daily/${provider}/${cleanSymbol}/${request.interval}/${dayDate}`;
-          const encoded = KlineBinaryCodec.encode(pts);
-          this.storage.archiveCache.setArchive(dailyKey, encoded).catch(() => {});
+      if (fetchFromMs < request.endMs) {
+        const queueKey = `klines:${provider}:${marketSymbol}:${request.interval}:${fetchFromMs}:${request.endMs}`;
+        const recentPoints = await this.taskQueue.enqueue(queueKey, async () => {
+          return provider === "binance"
+            ? await this.fetchRecentBinance(marketSymbol, request.interval, fetchFromMs, request.endMs, request.signal)
+            : await this.fetchRecentGate(marketSymbol, request.interval, fetchFromMs, request.endMs, request.signal);
+        });
+
+        for (const p of recentPoints) {
+          pointsMap.set(p.timestamp, p);
+        }
+
+        // Persist completed past days into storage daily archive
+        if (this.storage && recentPoints.length > 0) {
+          const dayBuckets = new Map<string, KlinePoint[]>();
+
+          for (const p of recentPoints) {
+            const dStart = Math.floor(p.timestamp / ONE_DAY_MS) * ONE_DAY_MS;
+            if (dStart + ONE_DAY_MS <= nowMs) {
+              const dayDate = new Date(dStart).toISOString().slice(0, 10);
+              const list = dayBuckets.get(dayDate);
+              if (list) {
+                list.push(p);
+              } else {
+                dayBuckets.set(dayDate, [p]);
+              }
+            }
+          }
+
+          for (const [dayDate, pts] of dayBuckets.entries()) {
+            const dailyKey = `daily/${provider}/${cleanSymbol}/${request.interval}/${dayDate}`;
+            const encoded = KlineBinaryCodec.encode(pts);
+            this.storage.archiveCache.setArchive(dailyKey, encoded).catch(() => {});
+          }
         }
       }
     }
@@ -389,6 +502,12 @@ export class UnifiedKlineService {
       correlationId: "unified-kline-binance",
       ...(signal === undefined ? {} : { signal }),
     };
+
+    if (this.binanceAdapter && !this.hasCustomBinanceBaseUrl && typeof this.binanceAdapter.getFiveMinuteKlines === "function") {
+      const points = await this.binanceAdapter.getFiveMinuteKlines(symbol, startMs, endMs, attemptContext, interval);
+      return [...points];
+    }
+
     const points = await fetchBinanceFiveMinuteKlines(
       this.transport,
       this.binanceBaseUrl,

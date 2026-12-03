@@ -1,16 +1,33 @@
 import type { ArchiveProviderAdapter } from "./ArchiveProviderAdapter";
 import type { KlinePoint } from "../domain/klineModels";
 import { decompressZipSingleFile } from "../transport/decompression";
+import { normalizeApprovedBaseUrl } from "../transport/HttpTransport";
+
+export const BINANCE_ARCHIVE_BASE_URL = "https://data.binance.vision";
+
+export interface BinanceArchiveAdapterOptions {
+  readonly baseUrl?: string | undefined;
+  readonly allowInsecureHttp?: boolean | undefined;
+}
 
 export class BinanceArchiveAdapter implements ArchiveProviderAdapter {
   readonly provider = "binance" as const;
+  private readonly baseUrl: string;
+
+  constructor(options: BinanceArchiveAdapterOptions = {}) {
+    this.baseUrl = normalizeApprovedBaseUrl(
+      options.baseUrl ?? BINANCE_ARCHIVE_BASE_URL,
+      options.allowInsecureHttp ?? false,
+      "Binance archive base",
+    );
+  }
 
   getMonthlyArchiveUrl(symbol: string, interval: string, year: number, month: number): string {
     const clean = symbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
     const pair = clean.endsWith("USDT") ? clean : `${clean}USDT`;
     const cleanInterval = interval.toLowerCase().replace(/[^a-z0-9]/g, "");
     const mm = String(month).padStart(2, "0");
-    return `https://data.binance.vision/data/spot/monthly/klines/${pair}/${cleanInterval}/${pair}-${cleanInterval}-${year}-${mm}.zip`;
+    return `${this.baseUrl}/data/spot/monthly/klines/${pair}/${cleanInterval}/${pair}-${cleanInterval}-${year}-${mm}.zip`;
   }
 
   async parseArchive(rawData: Buffer | Uint8Array): Promise<KlinePoint[]> {

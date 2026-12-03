@@ -24,11 +24,12 @@ export class TokenSupportStore implements TokenSupportStoreInterface {
     return this.store.get(token, provider);
   }
 
-  set(token: string, provider: TokenSupportProvider, supported: boolean): void {
+  set(token: string, provider: TokenSupportProvider, supported: boolean): Promise<void> | void {
     const res = this.store.set(token, provider, supported);
     if (res && typeof (res as Promise<void>).catch === "function") {
-      (res as Promise<void>).catch(() => undefined);
+      return (res as Promise<void>).catch(() => undefined);
     }
+    return res;
   }
 
   async setBatch(records: readonly { token: string; provider: TokenSupportProvider; supported: boolean }[]): Promise<void> {

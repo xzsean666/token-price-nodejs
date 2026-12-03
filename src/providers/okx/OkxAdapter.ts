@@ -1,4 +1,4 @@
-import { AxiosHttpTransport } from "../../transport/AxiosHttpTransport";
+import { createDefaultHttpTransport } from "../../transport/defaultTransport";
 import { parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
 import { TokenPriceError } from "../../domain/errors";
 import type { TokenPriceProviderResult } from "../../domain/priceModels";
@@ -24,7 +24,7 @@ export class OkxAdapter implements TokenPriceProviderAdapter {
   private readonly baseUrl: string;
 
   constructor(options: OkxAdapterOptions = {}) {
-    this.transport = options.transport ?? new AxiosHttpTransport();
+    this.transport = options.transport ?? createDefaultHttpTransport();
     this.baseUrl = normalizeBaseUrl(options.baseUrl ?? OKX_SPOT_BASE_URL, options.allowInsecureHttp ?? false);
   }
 

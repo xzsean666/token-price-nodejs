@@ -90,8 +90,10 @@ export class SqlitePriceStorage implements PriceStorage {
 
     try {
       if (this.path !== ":memory:") {
-        const { mkdirSync } = await import("node:fs");
-        const { dirname, resolve } = await import("node:path");
+        const fsModule = "node:fs";
+        const pathModule = "node:path";
+        const { mkdirSync } = await import(/* @vite-ignore */ fsModule);
+        const { dirname, resolve } = await import(/* @vite-ignore */ pathModule);
         mkdirSync(dirname(resolve(this.path)), { recursive: true });
       }
 
@@ -328,16 +330,27 @@ export class SqlitePriceStorage implements PriceStorage {
 
       const requestedIso = params.timestamp;
       const requestedMs = Date.parse(requestedIso);
+      const hasMaxDist = params.maxDistanceMs !== undefined && Number.isFinite(params.maxDistanceMs);
+      const lowerIso = hasMaxDist ? new Date(Math.max(0, requestedMs - params.maxDistanceMs!)).toISOString() : null;
+      const upperIso = hasMaxDist ? new Date(requestedMs + params.maxDistanceMs!).toISOString() : null;
 
-      const before = await exec.get<PricePointRecord>(
-        `SELECT scope_key, timestamp, payload FROM sdk_price_points WHERE ${scopeFilter.sql} AND timestamp <= ? ORDER BY timestamp DESC, scope_key ASC LIMIT 1`,
-        [scopeFilter.value, requestedIso],
-      );
+      let before: PricePointRecord | undefined;
+      if (params.direction !== "after") {
+        const beforeSql = lowerIso
+          ? `SELECT scope_key, timestamp, payload FROM sdk_price_points WHERE ${scopeFilter.sql} AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp DESC, scope_key ASC LIMIT 1`
+          : `SELECT scope_key, timestamp, payload FROM sdk_price_points WHERE ${scopeFilter.sql} AND timestamp <= ? ORDER BY timestamp DESC, scope_key ASC LIMIT 1`;
+        const beforeParams = lowerIso ? [scopeFilter.value, lowerIso, requestedIso] : [scopeFilter.value, requestedIso];
+        before = await exec.get<PricePointRecord>(beforeSql, beforeParams);
+      }
 
-      const after = await exec.get<PricePointRecord>(
-        `SELECT scope_key, timestamp, payload FROM sdk_price_points WHERE ${scopeFilter.sql} AND timestamp >= ? ORDER BY timestamp ASC, scope_key ASC LIMIT 1`,
-        [scopeFilter.value, requestedIso],
-      );
+      let after: PricePointRecord | undefined;
+      if (params.direction !== "before") {
+        const afterSql = upperIso
+          ? `SELECT scope_key, timestamp, payload FROM sdk_price_points WHERE ${scopeFilter.sql} AND timestamp >= ? AND timestamp <= ? ORDER BY timestamp ASC, scope_key ASC LIMIT 1`
+          : `SELECT scope_key, timestamp, payload FROM sdk_price_points WHERE ${scopeFilter.sql} AND timestamp >= ? ORDER BY timestamp ASC, scope_key ASC LIMIT 1`;
+        const afterParams = upperIso ? [scopeFilter.value, requestedIso, upperIso] : [scopeFilter.value, requestedIso];
+        after = await exec.get<PricePointRecord>(afterSql, afterParams);
+      }
 
       let selected: PricePointRecord | undefined;
       if (params.direction === "before") {

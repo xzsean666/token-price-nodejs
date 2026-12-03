@@ -141,8 +141,8 @@ export class PriceSyncService {
       const distance = Math.abs(parseTimestamp(point.timestamp).ms - requested.ms);
       if (maxDistanceMs === undefined || distance <= maxDistanceMs) {
         const rawPoint: any = point.payload;
-        const price = typeof rawPoint === "string" ? rawPoint : rawPoint?.priceUsd ?? rawPoint?.price ?? rawPoint?.close;
-        if (typeof price === "string" && /^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(price)) {
+        const price = extractValidPrice(typeof rawPoint === "string" ? rawPoint : rawPoint?.priceUsd ?? rawPoint?.price ?? rawPoint?.close);
+        if (price !== null) {
           const selected = parseScope(point.scopeKey);
           return {
             ...base,
@@ -349,6 +349,24 @@ export class PriceSyncService {
     const n = Number(m[1]);
     return n * (m[2] === "s" ? 1_000 : m[2] === "m" ? 60_000 : m[2] === "h" ? 3_600_000 : 86_400_000);
   }
+}
+
+function extractValidPrice(value: unknown): string | null {
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0) return null;
+    const str = String(value);
+    return str.includes("e") || str.includes("E") ? value.toFixed(18).replace(/\.?0+$/, "") : str;
+  }
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  if (/^(?:0|[1-9]\d*)(?:\.\d+)?$/.test(trimmed)) return trimmed;
+  if (/^(?:0|[1-9]\d*)(?:\.\d+)?[eE][+-]?\d+$/.test(trimmed)) {
+    const num = Number(trimmed);
+    if (Number.isFinite(num) && num >= 0) {
+      return num === 0 ? "0" : num.toFixed(18).replace(/\.?0+$/, "");
+    }
+  }
+  return null;
 }
 
 function normalizeToken(token: string): string {

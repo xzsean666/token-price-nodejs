@@ -6,14 +6,15 @@ Designed to work cross-platform just like `evm-call`, featuring multi-exchange p
 
 ## Features
 
-- **Isomorphic Architecture**: Runs seamlessly in Node.js (v20+) and modern web browsers.
+- **Isomorphic Architecture**: Runs in Node.js (v20+; built-in `node:sqlite` requires v22.5+) and modern web browsers / Edge runtimes.
 - **Dual-Storage Engine**:
-  - **Backend (Node.js)**: Built-in SQLite storage powered by native `node:sqlite` (zero native-compilation dependencies) or pluggable SQL adapters.
+  - **Backend (Node.js)**: Built-in SQLite storage powered by native `node:sqlite` (Node.js v22.5+, zero native-compilation dependencies) or pluggable SQL adapters (`customDb`).
   - **Frontend (Browser)**: Native IndexedDB storage with compound index cursor traversal for $O(\log N)$ directional timestamp queries (`before`, `after`, `nearest`).
   - **In-Memory**: High-speed memory driver for testing, SSR, or ephemeral environments.
 - **Isomorphic HTTP Transport**:
-  - `AxiosHttpTransport`: Default for Node.js environments.
-  - `FetchHttpTransport`: Zero-dependency fetch-based transport for browsers, Edge runtimes, and Cloudflare Workers.
+  - `AxiosHttpTransport`: Default in Node.js environments (supports HTTP(S) proxy configuration).
+  - `FetchHttpTransport`: Automatically selected in browsers and Edge runtimes (`fetch`-based).
+  - Custom CORS proxy URLs (`binanceBaseUrl`, `gateBaseUrl`, `binanceArchiveBaseUrl`, `gateArchiveBaseUrl`) supported on `TokenPriceClient`.
 - **Isomorphic Decompression**:
   - Native `DecompressionStream` for Gzip and Deflate decompression in modern browsers and Node.js.
   - Handles Binance PKZip single-file decompression and Gate `.csv.gz` stream extraction directly in memory.
@@ -52,8 +53,8 @@ const prices = await client.getPriceHistory({
 
 // Query 5-minute historical klines
 const klines = await client.getKlines({
-  token: "BTC",
-  quote: "USDT",
+  baseSymbol: "BTC",
+  interval: "5m",
   start: "2026-01-01T00:00:00.000Z",
   end: "2026-01-02T00:00:00.000Z",
 });

@@ -1,4 +1,4 @@
-import { AxiosHttpTransport } from "../../transport/AxiosHttpTransport";
+import { createDefaultHttpTransport } from "../../transport/defaultTransport";
 import { parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
 import { TokenPriceError } from "../../domain/errors";
 import type { TokenPriceProviderResult } from "../../domain/priceModels";
@@ -26,7 +26,7 @@ export class GeckoTerminalAdapter implements TokenPriceProviderAdapter {
   private readonly networks: readonly string[];
 
   constructor(options: GeckoTerminalAdapterOptions = {}) {
-    this.transport = options.transport ?? new AxiosHttpTransport();
+    this.transport = options.transport ?? createDefaultHttpTransport();
     this.baseUrl = normalizeBaseUrl(options.baseUrl ?? GECKO_TERMINAL_BASE_URL, options.allowInsecureHttp ?? false);
     this.networks = Object.freeze([...(options.networks ?? ["eth", "bsc", "polygon_pos", "arbitrum", "base", "optimism"])]);
   }

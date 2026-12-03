@@ -1,4 +1,3 @@
-import axios from "axios";
 import type { KlinePoint } from "../domain/klineModels";
 import { KlineBinaryCodec } from "./KlineBinaryCodec";
 import type { ArchiveProviderAdapter } from "./ArchiveProviderAdapter";
@@ -7,6 +6,8 @@ import { GateArchiveAdapter } from "./GateArchiveAdapter";
 import { TokenPriceError } from "../domain/errors";
 import type { PriceStorage } from "../storage/PriceStorage";
 import type { HttpTransport } from "../transport/HttpTransport";
+import { createDefaultHttpTransport } from "../transport/defaultTransport";
+import { MAX_DECOMPRESSED_BYTES } from "../transport/decompression";
 import { TaskQueue, globalTaskQueue } from "../services/TaskQueue";
 
 export interface KlineArchiveManagerOptions {
@@ -19,26 +20,45 @@ export interface KlineArchiveManagerOptions {
   readonly axiosInstance?: any | undefined;
   readonly transport?: HttpTransport | undefined;
   readonly taskQueue?: TaskQueue | undefined;
+  readonly binanceArchiveBaseUrl?: string | undefined;
+  readonly gateArchiveBaseUrl?: string | undefined;
+  readonly allowInsecureHttp?: boolean | undefined;
+  readonly maxDownloadBytes?: number | undefined;
 }
 
 export class KlineArchiveManager {
   private readonly ttlMs: number;
   private readonly storage: PriceStorage | null;
   private readonly fallbackMemoryCache = new Map<string, Uint8Array>();
-  private readonly axiosClient: typeof axios;
+  private readonly axiosClient: any;
   private readonly transport: HttpTransport | null;
   private readonly taskQueue: TaskQueue;
-  private readonly adapters = new Map<"binance" | "gate", ArchiveProviderAdapter>([
-    ["binance", new BinanceArchiveAdapter()],
-    ["gate", new GateArchiveAdapter()],
-  ]);
+  private readonly maxDownloadBytes: number;
+  private readonly adapters: Map<"binance" | "gate", ArchiveProviderAdapter>;
 
   constructor(options: KlineArchiveManagerOptions = {}) {
     this.ttlMs = options.ttlMs ?? 0; // 0 = permanent cache, never expires automatically
     this.storage = options.storage ?? null;
-    this.axiosClient = options.axiosInstance ?? axios;
-    this.transport = options.transport ?? null;
+    this.axiosClient = options.axiosInstance ?? null;
+    this.transport = options.transport ?? (this.axiosClient ? null : createDefaultHttpTransport());
     this.taskQueue = options.taskQueue ?? globalTaskQueue;
+    this.maxDownloadBytes = options.maxDownloadBytes ?? MAX_DECOMPRESSED_BYTES;
+    this.adapters = new Map<"binance" | "gate", ArchiveProviderAdapter>([
+      [
+        "binance",
+        new BinanceArchiveAdapter({
+          baseUrl: options.binanceArchiveBaseUrl,
+          allowInsecureHttp: options.allowInsecureHttp,
+        }),
+      ],
+      [
+        "gate",
+        new GateArchiveAdapter({
+          baseUrl: options.gateArchiveBaseUrl,
+          allowInsecureHttp: options.allowInsecureHttp,
+        }),
+      ],
+    ]);
   }
 
   /**
@@ -106,16 +126,36 @@ export class KlineArchiveManager {
           if (res.status !== 200 || !res.body) {
             throw new Error(`HTTP ${res.status}`);
           }
+          const contentLen = Number(res.headers["content-length"]);
+          if (Number.isFinite(contentLen) && contentLen > this.maxDownloadBytes) {
+            throw new TokenPriceError({
+              code: "INVALID_PROVIDER_RESPONSE",
+              message: "Kline archive download exceeds maximum allowed size.",
+              retryable: false,
+              provider,
+            });
+          }
           rawBuffer = res.body instanceof Uint8Array ? res.body : new Uint8Array(res.body);
         } else {
           const res = await this.axiosClient.get(url, {
             responseType: "arraybuffer",
             timeout: 60_000,
+            maxContentLength: this.maxDownloadBytes,
+            maxBodyLength: this.maxDownloadBytes,
             ...(signal === undefined ? {} : { signal }),
           });
           rawBuffer = res.data instanceof Uint8Array ? res.data : new Uint8Array(res.data);
         }
+        if (rawBuffer.byteLength > this.maxDownloadBytes) {
+          throw new TokenPriceError({
+            code: "INVALID_PROVIDER_RESPONSE",
+            message: "Kline archive payload exceeds maximum allowed size.",
+            retryable: false,
+            provider,
+          });
+        }
       } catch (error: any) {
+        if (error instanceof TokenPriceError) throw error;
         if (signal?.aborted) {
           throw new TokenPriceError({
             code: "REQUEST_ABORTED",

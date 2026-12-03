@@ -1,9 +1,26 @@
 import type { ArchiveProviderAdapter } from "./ArchiveProviderAdapter";
 import type { KlinePoint } from "../domain/klineModels";
 import { decompressGzip } from "../transport/decompression";
+import { normalizeApprovedBaseUrl } from "../transport/HttpTransport";
+
+export const GATE_ARCHIVE_BASE_URL = "https://download.gatedata.org";
+
+export interface GateArchiveAdapterOptions {
+  readonly baseUrl?: string | undefined;
+  readonly allowInsecureHttp?: boolean | undefined;
+}
 
 export class GateArchiveAdapter implements ArchiveProviderAdapter {
   readonly provider = "gate" as const;
+  private readonly baseUrl: string;
+
+  constructor(options: GateArchiveAdapterOptions = {}) {
+    this.baseUrl = normalizeApprovedBaseUrl(
+      options.baseUrl ?? GATE_ARCHIVE_BASE_URL,
+      options.allowInsecureHttp ?? false,
+      "Gate archive base",
+    );
+  }
 
   getMonthlyArchiveUrl(symbol: string, interval: string, year: number, month: number): string {
     const clean = symbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -12,7 +29,7 @@ export class GateArchiveAdapter implements ArchiveProviderAdapter {
     const cleanInterval = interval.toLowerCase().replace(/[^a-z0-9]/g, "");
     const mm = String(month).padStart(2, "0");
     const yyyymm = `${year}${mm}`;
-    return `https://download.gatedata.org/spot/candlesticks_${cleanInterval}/${yyyymm}/${pair}-${yyyymm}.csv.gz`;
+    return `${this.baseUrl}/spot/candlesticks_${cleanInterval}/${yyyymm}/${pair}-${yyyymm}.csv.gz`;
   }
 
   async parseArchive(rawData: Buffer | Uint8Array, interval: string): Promise<KlinePoint[]> {

@@ -1,4 +1,4 @@
-import { AxiosHttpTransport } from "../../transport/AxiosHttpTransport";
+import { createDefaultHttpTransport } from "../../transport/defaultTransport";
 import { parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
 import { TokenPriceError } from "../../domain/errors";
 import type { TokenPriceProviderResult } from "../../domain/priceModels";
@@ -37,14 +37,13 @@ export class BinanceAdapter implements TokenPriceProviderAdapter {
   private nextEndpointIndex = 0;
 
   constructor(options: BinanceAdapterOptions = {}) {
-    this.transport = options.transport ?? new AxiosHttpTransport();
+    this.transport = options.transport ?? createDefaultHttpTransport();
     const allowInsecure = options.allowInsecureHttp ?? false;
     const isExplicitConfig = options.baseUrl !== undefined || options.baseUrls !== undefined;
     const configured = options.baseUrls ?? (options.baseUrl ? [options.baseUrl] : BINANCE_SPOT_ENDPOINTS);
+    const normalized = [...new Set(configured.map((value) => normalizeBaseUrl(value, allowInsecure)))];
     this.baseUrls = Object.freeze(
-      [...new Set(configured.map((value) => normalizeBaseUrl(value, allowInsecure)))].filter(
-        (endpoint) => isApprovedEndpoint(endpoint, allowInsecure || isExplicitConfig),
-      ),
+      isExplicitConfig ? normalized : normalized.filter((endpoint) => isApprovedEndpoint(endpoint, allowInsecure)),
     );
     if (this.baseUrls.length === 0) throw new Error("Binance endpoint pool is empty.");
   }

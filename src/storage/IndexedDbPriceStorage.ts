@@ -436,7 +436,9 @@ export class IndexedDbPriceStorage implements PriceStorage {
             if (ttlMs > 0 && Date.now() - row.updated_at > ttlMs) {
               const delTx = db.transaction("kline_archive", "readwrite");
               delTx.objectStore("kline_archive").delete(key);
-              return resolve(null);
+              delTx.oncomplete = () => resolve(null);
+              delTx.onerror = () => resolve(null);
+              return;
             }
             resolve(row.data);
           };

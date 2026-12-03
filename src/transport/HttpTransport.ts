@@ -92,6 +92,24 @@ export function parseHttpProxyUrl(rawUrl: string): HttpProxy {
   };
 }
 
+/**
+ * Validates and normalizes an HTTP(S) base URL for exchange/archive endpoints.
+ * Rejects embedded credentials, query/hash fragments, and plain HTTP unless loopback or explicitly allowed.
+ */
+export function normalizeApprovedBaseUrl(
+  value: string,
+  allowInsecureHttp: boolean = false,
+  label: string = "Base",
+): string {
+  const parsed = new URL(value);
+  const loopback = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
+  const allowedProtocol = parsed.protocol === "https:" || (parsed.protocol === "http:" && (allowInsecureHttp || loopback));
+  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "" || !allowedProtocol) {
+    throw new Error(`${label} URL must be an approved HTTP(S) URL.`);
+  }
+  return value.replace(/\/$/, "");
+}
+
 export interface HttpTransport {
   request<T = any>(request: HttpRequest): Promise<HttpResponse<T>>;
 }
