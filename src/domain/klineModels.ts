@@ -49,8 +49,11 @@ export interface KlineResult {
   readonly points: readonly KlinePoint[];
 }
 
-export function normalizeKlineRequest(request: KlineRequest): NormalizedKlineRequest {
-  const baseSymbol = normalizeBaseTokenSymbol(request.baseSymbol);
+export function normalizeKlineRequest(
+  request: KlineRequest,
+  aliases: Readonly<Record<string, string>> = {},
+): NormalizedKlineRequest {
+  const baseSymbol = normalizeBaseTokenSymbol(request.baseSymbol, aliases);
   if (!baseSymbol) {
     throw tokenPriceError("TOKEN_NOT_FOUND", "baseSymbol is required.");
   }

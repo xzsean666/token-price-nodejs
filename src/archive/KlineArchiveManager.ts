@@ -85,7 +85,24 @@ export class KlineArchiveManager {
       });
     }
 
+    if (!Number.isInteger(year) || year < 2000 || year > 2100 || !Number.isInteger(month) || month < 1 || month > 12) {
+      throw new TokenPriceError({
+        code: "PRICE_RANGE_INVALID",
+        message: `Invalid archive year/month: ${year}-${month}.`,
+        retryable: false,
+        provider,
+      });
+    }
+
     const baseSymbol = normalizeBaseTokenSymbol(symbol);
+    if (!baseSymbol) {
+      throw new TokenPriceError({
+        code: "TOKEN_NOT_FOUND",
+        message: "Symbol is required for archive lookup.",
+        retryable: false,
+        provider,
+      });
+    }
     const mm = String(month).padStart(2, "0");
     const cacheKey = `${provider}/${baseSymbol}/${interval}/${year}-${mm}`;
 
@@ -96,103 +113,88 @@ export class KlineArchiveManager {
     }
 
     // 2. Slow path: Enqueue download and encode with in-flight deduplication and concurrency control
-    return this.taskQueue.enqueue(`archive:${cacheKey}`, async () => {
-      // Re-check cache after acquiring execution slot
-      const recheck = await this.readCache(cacheKey);
-      if (recheck) {
-        return recheck;
-      }
+    return this.taskQueue.enqueue(
+      `archive:${cacheKey}`,
+      async () => {
+        // Re-check cache after acquiring execution slot
+        const recheck = await this.readCache(cacheKey);
+        if (recheck) {
+          return recheck;
+        }
 
-      if (signal?.aborted) {
-        throw new TokenPriceError({
-          code: "REQUEST_ABORTED",
-          message: "Kline archive download was aborted.",
-          retryable: false,
-          provider,
-        });
-      }
-
-      const url = adapter.getMonthlyArchiveUrl(baseSymbol, interval, year, month);
-      let rawBuffer: Uint8Array;
-      try {
-        if (this.transport) {
-          const res = await this.transport.request<ArrayBuffer | Uint8Array>({
-            method: "GET",
-            url,
-            responseType: "arraybuffer",
-            timeoutMs: 60_000,
-            ...(signal === undefined ? {} : { signal }),
-          });
-          if (res.status !== 200 || !res.body) {
-            throw new Error(`HTTP ${res.status}`);
+        const url = adapter.getMonthlyArchiveUrl(baseSymbol, interval, year, month);
+        let rawBuffer: Uint8Array;
+        try {
+          if (this.transport) {
+            const res = await this.transport.request<ArrayBuffer | Uint8Array>({
+              method: "GET",
+              url,
+              responseType: "arraybuffer",
+              timeoutMs: 60_000,
+            });
+            if (res.status !== 200 || !res.body) {
+              throw new Error(`HTTP ${res.status}`);
+            }
+            const contentLen = Number(res.headers["content-length"]);
+            if (Number.isFinite(contentLen) && contentLen > this.maxDownloadBytes) {
+              throw new TokenPriceError({
+                code: "INVALID_PROVIDER_RESPONSE",
+                message: "Kline archive download exceeds maximum allowed size.",
+                retryable: false,
+                provider,
+              });
+            }
+            rawBuffer = res.body instanceof Uint8Array ? res.body : new Uint8Array(res.body);
+          } else {
+            const res = await this.axiosClient.get(url, {
+              responseType: "arraybuffer",
+              timeout: 60_000,
+              maxContentLength: this.maxDownloadBytes,
+              maxBodyLength: this.maxDownloadBytes,
+            });
+            rawBuffer = res.data instanceof Uint8Array ? res.data : new Uint8Array(res.data);
           }
-          const contentLen = Number(res.headers["content-length"]);
-          if (Number.isFinite(contentLen) && contentLen > this.maxDownloadBytes) {
+          if (rawBuffer.byteLength > this.maxDownloadBytes) {
             throw new TokenPriceError({
               code: "INVALID_PROVIDER_RESPONSE",
-              message: "Kline archive download exceeds maximum allowed size.",
+              message: "Kline archive payload exceeds maximum allowed size.",
               retryable: false,
               provider,
             });
           }
-          rawBuffer = res.body instanceof Uint8Array ? res.body : new Uint8Array(res.body);
-        } else {
-          const res = await this.axiosClient.get(url, {
-            responseType: "arraybuffer",
-            timeout: 60_000,
-            maxContentLength: this.maxDownloadBytes,
-            maxBodyLength: this.maxDownloadBytes,
-            ...(signal === undefined ? {} : { signal }),
-          });
-          rawBuffer = res.data instanceof Uint8Array ? res.data : new Uint8Array(res.data);
-        }
-        if (rawBuffer.byteLength > this.maxDownloadBytes) {
+        } catch (error: any) {
+          if (error instanceof TokenPriceError) throw error;
           throw new TokenPriceError({
-            code: "INVALID_PROVIDER_RESPONSE",
-            message: "Kline archive payload exceeds maximum allowed size.",
-            retryable: false,
+            code: "PROVIDER_UNAVAILABLE",
+            message: `Failed to download kline archive from ${provider} for ${baseSymbol} ${year}-${mm}.`,
+            retryable: true,
             provider,
+            cause: error,
           });
         }
-      } catch (error: any) {
-        if (error instanceof TokenPriceError) throw error;
-        if (signal?.aborted) {
-          throw new TokenPriceError({
-            code: "REQUEST_ABORTED",
-            message: "Kline archive download was aborted.",
-            retryable: false,
-            provider,
-          });
+
+        // Parse and normalize into points
+        const points = await adapter.parseArchive(rawBuffer, interval);
+
+        // Encode to compact 16-byte fixed-length binary
+        const binaryData = KlineBinaryCodec.encode(points);
+
+        // Write to storage cache (permanent by default, stored in SQLite sdk_kline_archive_cache / IndexedDB)
+        await this.writeCache(cacheKey, binaryData);
+
+        // Clean up any daily fragments for this month now that full month is sealed!
+        if (this.storage?.archiveCache.deletePrefix) {
+          try {
+            await this.storage.archiveCache.deletePrefix(`daily/${provider}/${baseSymbol}/${interval}/${year}-${mm}`);
+          } catch {
+            // Ignore
+          }
         }
-        throw new TokenPriceError({
-          code: "PROVIDER_UNAVAILABLE",
-          message: `Failed to download kline archive from ${provider} for ${baseSymbol} ${year}-${mm}.`,
-          retryable: true,
-          provider,
-          cause: error,
-        });
-      }
 
-      // Parse and normalize into points
-      const points = await adapter.parseArchive(rawBuffer, interval);
-
-      // Encode to compact 16-byte fixed-length binary
-      const binaryData = KlineBinaryCodec.encode(points);
-
-      // Write to storage cache (permanent by default, stored in SQLite sdk_kline_archive_cache / IndexedDB)
-      await this.writeCache(cacheKey, binaryData);
-
-      // Clean up any daily fragments for this month now that full month is sealed!
-      if (this.storage?.archiveCache.deletePrefix) {
-        try {
-          await this.storage.archiveCache.deletePrefix(`daily/${provider}/${baseSymbol}/${interval}/${year}-${mm}`);
-        } catch {
-          // Ignore
-        }
-      }
-
-      return binaryData;
-    });
+        return binaryData;
+      },
+      signal,
+    );
   }
 
   /**
@@ -230,33 +232,36 @@ export class KlineArchiveManager {
     const year = d.getUTCFullYear();
     const month = d.getUTCMonth() + 1;
     const binaryData = await this.getMonthlyBinary(provider, symbol, interval, year, month, signal);
-    const point = KlineBinaryCodec.findPointAt(binaryData, targetMs, direction, maxDistanceMs);
-    if (point) return point;
+    let point = KlineBinaryCodec.findPointAt(binaryData, targetMs, direction, maxDistanceMs);
 
-    // Month boundary check: if direction is "before" (or "nearest") and target is near the start of the month,
-    // look in the previous month's archive.
-    if (direction === "before" || direction === "nearest") {
-      const monthStartMs = Date.UTC(year, month - 1, 1, 0, 0, 0, 0);
-      const distFromStart = targetMs - monthStartMs;
-      const effectiveMaxDist = maxDistanceMs ?? 5 * 60 * 1000;
-      if (distFromStart >= 0 && distFromStart <= effectiveMaxDist) {
-        let prevYear = year;
-        let prevMonth = month - 1;
-        if (prevMonth < 1) {
-          prevMonth = 12;
-          prevYear--;
+    const effectiveMaxDist = maxDistanceMs ?? 5 * 60 * 1000;
+    const sides: Array<"before" | "after"> = direction === "nearest" ? ["before", "after"] : [direction];
+
+    for (const side of sides) {
+      const boundaryMs = side === "before" ? Date.UTC(year, month - 1, 1, 0, 0, 0, 0) : Date.UTC(year, month, 1, 0, 0, 0, 0);
+      const distToBoundary = side === "before" ? targetMs - boundaryMs : boundaryMs - targetMs;
+      const currentDist = point ? Math.abs(point.timestamp - targetMs) : Infinity;
+
+      if (distToBoundary < 0 || distToBoundary > effectiveMaxDist || distToBoundary >= currentDist) {
+        continue;
+      }
+      if (side === "after" && boundaryMs > Date.now()) {
+        continue;
+      }
+
+      const [adjYear, adjMonth] = offsetCalendarMonth(year, month, side === "before" ? -1 : 1);
+      try {
+        const adjBinary = await this.getMonthlyBinary(provider, symbol, interval, adjYear, adjMonth, signal);
+        const adjPoint = KlineBinaryCodec.findPointAt(adjBinary, targetMs, side, maxDistanceMs);
+        if (adjPoint && (!point || Math.abs(adjPoint.timestamp - targetMs) < Math.abs(point.timestamp - targetMs))) {
+          point = adjPoint;
         }
-        try {
-          const prevBinary = await this.getMonthlyBinary(provider, symbol, interval, prevYear, prevMonth, signal);
-          const prevPoint = KlineBinaryCodec.findPointAt(prevBinary, targetMs, "before", maxDistanceMs);
-          if (prevPoint) return prevPoint;
-        } catch {
-          // If previous month archive is not available, ignore
-        }
+      } catch {
+        // Adjacent month archive may not be available
       }
     }
 
-    return null;
+    return point;
   }
 
   private async readCache(cacheKey: string): Promise<Uint8Array | null> {
@@ -300,4 +305,11 @@ export class KlineArchiveManager {
     }
     this.fallbackMemoryCache.clear();
   }
+}
+
+function offsetCalendarMonth(year: number, month: number, delta: -1 | 1): [number, number] {
+  const nextMonth = month + delta;
+  if (nextMonth < 1) return [year - 1, 12];
+  if (nextMonth > 12) return [year + 1, 1];
+  return [year, nextMonth];
 }

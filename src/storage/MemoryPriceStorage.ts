@@ -124,17 +124,19 @@ export class MemoryPriceStorage implements PriceStorage {
     queryPoint: async (params: QueryPointParams): Promise<QueryPointResult | null> => {
       const interval = params.interval ?? "5m";
       const targetScope = params.scopeKey ?? (params.exchange ? `${params.tokenKey}:${params.exchange}:${params.market ?? ""}:${params.quote ?? ""}:${interval}` : null);
+      const intervalSuffix = !targetScope && params.interval ? `:${params.interval}` : null;
       const requestedIso = params.timestamp;
       const requestedMs = Date.parse(requestedIso);
 
       let before: { scopeKey: string; timestamp: string; payload: string } | undefined;
       let after: { scopeKey: string; timestamp: string; payload: string } | undefined;
 
-      const minTimestamp = params.maxDistanceMs !== undefined && Number.isFinite(params.maxDistanceMs)
-        ? new Date(Math.max(0, requestedMs - params.maxDistanceMs)).toISOString()
+      const hasMaxDist = params.maxDistanceMs !== undefined && Number.isFinite(params.maxDistanceMs);
+      const minTimestamp = hasMaxDist
+        ? new Date(Math.max(0, Math.min(8.64e15, requestedMs - params.maxDistanceMs!))).toISOString()
         : null;
-      const maxTimestamp = params.maxDistanceMs !== undefined && Number.isFinite(params.maxDistanceMs)
-        ? new Date(requestedMs + params.maxDistanceMs).toISOString()
+      const maxTimestamp = hasMaxDist
+        ? new Date(Math.max(0, Math.min(8.64e15, requestedMs + params.maxDistanceMs!))).toISOString()
         : null;
 
       for (const [scopeKey, map] of this.pointsMap.entries()) {
@@ -142,6 +144,7 @@ export class MemoryPriceStorage implements PriceStorage {
           if (scopeKey !== targetScope) continue;
         } else {
           if (!scopeKey.startsWith(`${params.tokenKey}:`)) continue;
+          if (intervalSuffix && !scopeKey.endsWith(intervalSuffix)) continue;
         }
 
         for (const [timestamp, payload] of map.entries()) {

@@ -9,7 +9,7 @@ import type {
 } from "../domain/priceSyncModels";
 import type { BinanceAdapter } from "../providers/binance/BinanceAdapter";
 import type { TokenPriceProviderAdapter } from "../providers/TokenPriceProviderAdapter";
-import { formatDecimalPrice, generateUuid, normalizeTokenPriceHistoryRequest } from "../domain/priceOperations";
+import { formatDecimalPrice, generateUuid, normalizeBaseTokenSymbol, normalizeTokenPriceHistoryRequest, resolveTokenSymbolAlias } from "../domain/priceOperations";
 import type { PriceStorage, PriceSyncStoreInterface } from "../storage/PriceStorage";
 import { SqlitePriceStorage, type GenericSqlExecutor } from "../storage/SqlitePriceStorage";
 
@@ -52,6 +52,7 @@ export class PriceSyncService {
   private readonly unifiedKlineService: UnifiedKlineService | null;
   private readonly klineArchiveManager: KlineArchiveManager | null;
   private readonly taskQueue: TaskQueue;
+  private readonly scopeLocks = new Map<string, Promise<unknown>>();
 
   constructor(
     storage: PriceStorage | PriceSyncStoreInterface | GenericSqlExecutor,
@@ -74,17 +75,23 @@ export class PriceSyncService {
   }
 
   async update(input: PriceUpdateRequest): Promise<PriceUpdateResult> {
-    const range = await this.resolveRange(input, false);
-    const planned = await this.fetch(input, range);
-    await this.write(planned, false);
-    return this.result(planned, planned.rows.length);
+    const scope = this.scope(input);
+    return this.withScopeLock(scope, async () => {
+      const range = await this.resolveRange(input, false);
+      const planned = await this.fetch(input, range);
+      await this.write(planned, false);
+      return this.result(planned, planned.rows.length);
+    });
   }
 
   async recollect(input: PriceRecollectRequest): Promise<PriceUpdateResult & { operation: "recollect"; dryRun: boolean }> {
-    const range = await this.resolveRange(input, true);
-    const planned = await this.fetch(input, range);
-    if (!input.dryRun) await this.write(planned, input.strategy !== "merge");
-    return { ...this.result(planned, input.dryRun ? 0 : planned.rows.length), operation: "recollect", dryRun: input.dryRun ?? false };
+    const scope = this.scope(input);
+    return this.withScopeLock(scope, async () => {
+      const range = await this.resolveRange(input, true);
+      const planned = await this.fetch(input, range);
+      if (!input.dryRun) await this.write(planned, input.strategy !== "merge");
+      return { ...this.result(planned, input.dryRun ? 0 : planned.rows.length), operation: "recollect", dryRun: input.dryRun ?? false };
+    });
   }
 
   async getSyncStatus(input: Pick<PriceUpdateRequest, "token" | "exchange" | "market" | "quote" | "quoteCurrency" | "interval">) {
@@ -95,7 +102,23 @@ export class PriceSyncService {
 
   async resetPriceSync(input: PriceSyncScopeRequest): Promise<void> {
     const scope = this.scope(input);
-    await this.store.resetSync(scope);
+    return this.withScopeLock(scope, () => this.store.resetSync(scope));
+  }
+
+  private async withScopeLock<T>(scope: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.scopeLocks.get(scope) ?? Promise.resolve();
+    const next = prev.catch(() => undefined).then(fn);
+    const settled = next.then(
+      () => undefined,
+      () => undefined,
+    );
+    const cleanup = settled.finally(() => {
+      if (this.scopeLocks.get(scope) === cleanup) {
+        this.scopeLocks.delete(scope);
+      }
+    });
+    this.scopeLocks.set(scope, cleanup);
+    return next;
   }
 
   async resetSync(input: PriceSyncScopeRequest): Promise<void> {
@@ -111,7 +134,9 @@ export class PriceSyncService {
         ? (input.maxDistanceMs === null ? undefined : Number(input.maxDistanceMs))
         : 5 * 60 * 1000; // default: 5 minutes
     const tokenKey = this.tokenKey(input.token);
-    const quote = input.quoteCurrency ?? input.quote ?? "USDT";
+    const resolvedTokenSymbol = resolveTokenSymbolAlias(input.token, this.aliases);
+    const explicitQuote = input.quoteCurrency ?? input.quote ?? null;
+    const quote = explicitQuote ?? "USDT";
     const interval = input.interval ?? "5m";
     const autoFetch = input.autoFetch ?? true;
 
@@ -120,7 +145,7 @@ export class PriceSyncService {
       timestamp: requested.iso,
       requestedTimestamp: requested.iso,
       exchange: input.exchange?.toLowerCase() ?? null,
-      market: input.market?.toUpperCase() ?? null,
+      market: input.market?.trim().toUpperCase() || null,
       quoteCurrency: quote,
     };
 
@@ -129,9 +154,9 @@ export class PriceSyncService {
       tokenKey,
       scopeKey: input.exchange === undefined ? null : scope,
       exchange: input.exchange?.toLowerCase(),
-      market: input.market?.toUpperCase(),
-      quote,
-      interval,
+      market: input.market?.trim().toUpperCase() || undefined,
+      quote: explicitQuote ?? undefined,
+      interval: input.exchange !== undefined ? interval : (input.interval ?? undefined),
       timestamp: requested.iso,
       direction,
       maxDistanceMs,
@@ -148,7 +173,7 @@ export class PriceSyncService {
             ...base,
             exchange: base.exchange ?? selected?.exchange ?? null,
             market: base.market ?? selected?.market ?? null,
-            quoteCurrency: base.quoteCurrency ?? selected?.quote ?? null,
+            quoteCurrency: explicitQuote ?? selected?.quote ?? "USDT",
             status: "priced",
             state: "priced",
             price,
@@ -168,7 +193,7 @@ export class PriceSyncService {
 
         if (this.unifiedKlineService) {
           const res = await this.unifiedKlineService.getPointAt(
-            input.token,
+            resolvedTokenSymbol,
             interval,
             requested.ms,
             direction,
@@ -181,7 +206,7 @@ export class PriceSyncService {
         } else if (this.klineArchiveManager && (resolvedProvider === "binance" || resolvedProvider === "gate")) {
           klinePt = await this.klineArchiveManager.getPointAt(
             resolvedProvider as "binance" | "gate",
-            input.token,
+            resolvedTokenSymbol,
             interval,
             requested.ms,
             direction,
@@ -192,9 +217,9 @@ export class PriceSyncService {
 
         if (klinePt) {
           const distance = Math.abs(klinePt.timestamp - requested.ms);
-          const cleanToken = input.token.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+          const cleanToken = normalizeBaseTokenSymbol(resolvedTokenSymbol, this.aliases);
           const market =
-            input.market?.toUpperCase() ??
+            base.market ??
             (resolvedProvider === "binance" ? `${cleanToken}${quote.toUpperCase()}` : `${cleanToken}_${quote.toUpperCase()}`);
 
           return {
@@ -212,7 +237,10 @@ export class PriceSyncService {
             distanceMs: String(distance),
           };
         }
-      } catch {
+      } catch (err) {
+        if (err instanceof TokenPriceError && err.code === "REQUEST_ABORTED") {
+          throw err;
+        }
         // Fall through to missing
       }
     }
@@ -252,7 +280,7 @@ export class PriceSyncService {
     const to = parseTimestamp(input.toTimestamp ?? new Date()).iso;
     if (from >= to) throw new TokenPriceError({ code: "PRICE_RANGE_INVALID", message: "Price range must be non-empty and ordered.", retryable: false });
     const exchange = input.exchange.trim().toLowerCase();
-    const market = input.market?.trim().toUpperCase() ?? null;
+    const market = input.market?.trim().toUpperCase() || null;
     if (market === null) throw new TokenPriceError({ code: "TOKEN_AMBIGUOUS", message: "A market is required when a token has multiple price markets.", retryable: false, provider: exchange });
     return { from, to, scope, tokenKey: this.tokenKey(input.token), exchange, market, quote: input.quoteCurrency ?? input.quote ?? null, interval: input.interval ?? "5m" };
   }

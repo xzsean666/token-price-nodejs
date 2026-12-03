@@ -1,3 +1,5 @@
+import { tokenPriceError } from "../domain/errors";
+
 export interface TaskQueueOptions {
   /**
    * Maximum number of concurrent async tasks.
@@ -41,29 +43,34 @@ export class TaskQueue {
    * Enqueues an async task with concurrency control.
    * If a non-empty `key` is provided and an identical task is already running or queued,
    * reuses the existing in-flight Promise (singleflight coalescing).
+   * If an `AbortSignal` is supplied, only the caller's await is aborted without cancelling
+   * a shared in-flight task for other coalesced callers.
    */
-  async enqueue<T>(key: string | null | undefined, task: () => Promise<T>): Promise<T> {
+  async enqueue<T>(key: string | null | undefined, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (signal?.aborted) {
+      throw tokenPriceError("REQUEST_ABORTED", "Task was aborted.");
+    }
+
+    let promise: Promise<T> | undefined;
     if (key) {
-      const existing = this.inFlight.get(key);
-      if (existing) {
-        return existing as Promise<T>;
+      promise = this.inFlight.get(key) as Promise<T> | undefined;
+    }
+
+    if (!promise) {
+      promise = this.schedule(task);
+      if (key) {
+        this.inFlight.set(key, promise);
+        promise
+          .finally(() => {
+            if (this.inFlight.get(key) === promise) {
+              this.inFlight.delete(key);
+            }
+          })
+          .catch(() => {});
       }
     }
 
-    const promise = this.schedule(task);
-
-    if (key) {
-      this.inFlight.set(key, promise);
-      promise
-        .finally(() => {
-          if (this.inFlight.get(key) === promise) {
-            this.inFlight.delete(key);
-          }
-        })
-        .catch(() => {});
-    }
-
-    return promise;
+    return raceWithAbort(promise, signal);
   }
 
   private schedule<T>(task: () => Promise<T>): Promise<T> {
@@ -119,3 +126,26 @@ export class TaskQueue {
  * Global singleton task queue shared across client operations.
  */
 export const globalTaskQueue = new TaskQueue({ concurrency: 3 });
+
+export function raceWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(tokenPriceError("REQUEST_ABORTED", "Task was aborted."));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(tokenPriceError("REQUEST_ABORTED", "Task was aborted."));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}

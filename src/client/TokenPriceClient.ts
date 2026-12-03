@@ -33,6 +33,9 @@ export interface TokenPriceClientOptions {
   readonly storage?: PriceStorage | CreatePriceStorageOptions | undefined;
   readonly tokenAliases?: Readonly<Record<string, string>> | undefined;
   readonly priceAdapters?: readonly TokenPriceProviderAdapter[] | undefined;
+  /**
+   * @deprecated Disk cacheDir is removed in favor of unified SQLite/Storage archiving.
+   */
   readonly cacheDir?: string | undefined;
   readonly timeoutMs?: number | undefined;
   readonly taskQueue?: TaskQueue | undefined;
@@ -69,10 +72,10 @@ export class TokenPriceClient {
       (options.maxConcurrency ? new TaskQueue({ concurrency: options.maxConcurrency }) : globalTaskQueue);
 
     // 1. Storage setup
-    if (options.storage && "driver" in options.storage) {
-      this.storage = options.storage as PriceStorage;
+    if (isPriceStorage(options.storage)) {
+      this.storage = options.storage;
     } else {
-      this.storage = createPriceStorage(options.storage as CreatePriceStorageOptions | undefined);
+      this.storage = createPriceStorage(options.storage);
     }
 
     // 2. Adapters
@@ -86,9 +89,18 @@ export class TokenPriceClient {
       baseUrl: options.gateBaseUrl,
       allowInsecureHttp: options.allowInsecureHttp,
     });
-    const okxAdapter = new OkxAdapter({ transport });
-    const coinbaseAdapter = new CoinbaseAdapter({ transport });
-    const geckoAdapter = new GeckoTerminalAdapter({ transport });
+    const okxAdapter = new OkxAdapter({
+      transport,
+      allowInsecureHttp: options.allowInsecureHttp,
+    });
+    const coinbaseAdapter = new CoinbaseAdapter({
+      transport,
+      allowInsecureHttp: options.allowInsecureHttp,
+    });
+    const geckoAdapter = new GeckoTerminalAdapter({
+      transport,
+      allowInsecureHttp: options.allowInsecureHttp,
+    });
 
     const adapters = options.priceAdapters ?? [
       this.binanceAdapter,
@@ -118,6 +130,7 @@ export class TokenPriceClient {
       gateBaseUrl: options.gateBaseUrl,
       allowInsecureHttp: options.allowInsecureHttp,
       negativeTtlMs: options.supportNegativeTtlMs,
+      tokenAliases: this.tokenAliases,
     });
     this.klineArchiveManager = new KlineArchiveManager({
       cacheDir: options.cacheDir,
@@ -141,6 +154,7 @@ export class TokenPriceClient {
         binanceBaseUrl: options.binanceBaseUrl,
         gateBaseUrl: options.gateBaseUrl,
         allowInsecureHttp: options.allowInsecureHttp,
+        tokenAliases: this.tokenAliases,
       },
     );
 
@@ -180,11 +194,11 @@ export class TokenPriceClient {
 
   // K-line services
   getKlines(request: KlineRequest): Promise<KlineResult> {
-    return this.unifiedKlineService.getKlines(normalizeKlineRequest(request));
+    return this.unifiedKlineService.getKlines(normalizeKlineRequest(request, this.tokenAliases));
   }
 
   getKlinesPrices(request: KlineRequest): Promise<readonly KlinePoint[]> {
-    return this.unifiedKlineService.getKlinesPrices(normalizeKlineRequest(request));
+    return this.unifiedKlineService.getKlinesPrices(normalizeKlineRequest(request, this.tokenAliases));
   }
 
   getBinanceKlines(request: BinanceFiveMinuteKlineRequest): Promise<BinanceFiveMinuteKlineResult> {
@@ -275,4 +289,16 @@ export class TokenPriceClient {
 
 export function createTokenPriceClient(options: TokenPriceClientOptions = {}): TokenPriceClient {
   return new TokenPriceClient(options);
+}
+
+function isPriceStorage(value: unknown): value is PriceStorage {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "initialize" in value &&
+    typeof (value as PriceStorage).initialize === "function" &&
+    "tokenSupport" in value &&
+    "priceSync" in value &&
+    "archiveCache" in value
+  );
 }

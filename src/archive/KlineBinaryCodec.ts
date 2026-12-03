@@ -8,11 +8,19 @@ export class KlineBinaryCodec {
    * Serializes an array of KlinePoint items into a contiguous 16-byte fixed-length binary Uint8Array.
    */
   static encode(points: readonly KlinePoint[]): Uint8Array {
-    // Sort ascending by timestamp and deduplicate
-    const sorted = [...points].sort((a, b) => a.timestamp - b.timestamp);
+    // Filter valid finite non-negative points, sort ascending by timestamp, and deduplicate
+    const valid: KlinePoint[] = [];
+    for (const p of points) {
+      if (!Number.isFinite(p.timestamp) || p.timestamp < 0) continue;
+      const priceNum = Number(p.priceUsd);
+      if (!Number.isFinite(priceNum) || priceNum < 0) continue;
+      valid.push({ timestamp: Math.trunc(p.timestamp), priceUsd: p.priceUsd });
+    }
+    valid.sort((a, b) => a.timestamp - b.timestamp);
+
     const deduped: KlinePoint[] = [];
     let lastTs = -1;
-    for (const p of sorted) {
+    for (const p of valid) {
       if (p.timestamp !== lastTs) {
         deduped.push(p);
         lastTs = p.timestamp;
@@ -45,10 +53,12 @@ export class KlineBinaryCodec {
     let endIndex = totalRecords;
 
     if (startMs !== undefined) {
-      startIndex = this.binarySearchLower(view, totalRecords, BigInt(Math.trunc(startMs)));
+      if (!Number.isFinite(startMs)) return [];
+      startIndex = startMs <= 0 ? 0 : this.binarySearchLower(view, totalRecords, BigInt(Math.trunc(startMs)));
     }
     if (endMs !== undefined) {
-      endIndex = this.binarySearchLower(view, totalRecords, BigInt(Math.trunc(endMs)));
+      if (!Number.isFinite(endMs)) return [];
+      endIndex = endMs <= 0 ? 0 : this.binarySearchLower(view, totalRecords, BigInt(Math.trunc(endMs)));
     }
 
     const count = Math.max(0, endIndex - startIndex);
@@ -81,8 +91,10 @@ export class KlineBinaryCodec {
     const totalRecords = Math.floor(bytes.byteLength / KLINE_RECORD_SIZE);
     if (totalRecords === 0) return null;
 
+    if (!Number.isFinite(targetMs)) return null;
+
     const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-    const targetBig = BigInt(Math.trunc(targetMs));
+    const targetBig = targetMs <= 0 ? 0n : BigInt(Math.trunc(targetMs));
     const idx = this.binarySearchLower(view, totalRecords, targetBig);
 
     let selectedIdx = -1;

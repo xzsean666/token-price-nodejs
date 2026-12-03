@@ -21,6 +21,7 @@ export class IndexedDbPriceStorage implements PriceStorage {
   private readonly dbName: string;
   private readonly idbFactory: IDBFactory;
   private db: IDBDatabase | null = null;
+  private initPromise: Promise<void> | null = null;
 
   constructor(options: IndexedDbStorageOptions = {}) {
     this.dbName = options.dbName ?? "token_price_db";
@@ -34,8 +35,9 @@ export class IndexedDbPriceStorage implements PriceStorage {
 
   async initialize(): Promise<void> {
     if (this.db !== null) return;
+    if (this.initPromise) return this.initPromise;
 
-    return new Promise((resolve, reject) => {
+    this.initPromise = new Promise((resolve, reject) => {
       const request = this.idbFactory.open(this.dbName, 1);
 
       request.onupgradeneeded = (event: IDBVersionChangeEvent) => {
@@ -52,12 +54,11 @@ export class IndexedDbPriceStorage implements PriceStorage {
           db.createObjectStore("price_sync_scopes", { keyPath: "scope_key" });
         }
 
-        // 3. price_points store
+        // 3. price_points store (primary keyPath ["scope_key", "timestamp"] already serves range queries)
         if (!db.objectStoreNames.contains("price_points")) {
           const store = db.createObjectStore("price_points", { keyPath: ["scope_key", "timestamp"] });
           store.createIndex("scope_key", "scope_key", { unique: false });
           store.createIndex("timestamp", "timestamp", { unique: false });
-          store.createIndex("scope_timestamp", ["scope_key", "timestamp"], { unique: true });
         }
 
         // 4. kline_archive store
@@ -76,6 +77,12 @@ export class IndexedDbPriceStorage implements PriceStorage {
         reject(storageError("Failed to open IndexedDB database.", request.error));
       };
     });
+
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
   }
 
   private getDb(): IDBDatabase {
@@ -288,8 +295,16 @@ export class IndexedDbPriceStorage implements PriceStorage {
       const db = this.getDb();
       const interval = params.interval ?? "5m";
       const scopeKey = params.scopeKey ?? (params.exchange ? `${params.tokenKey}:${params.exchange}:${params.market ?? ""}:${params.quote ?? ""}:${interval}` : null);
+      const intervalSuffix = !scopeKey && params.interval ? `:${params.interval}` : null;
       const requestedIso = params.timestamp;
       const requestedMs = Date.parse(requestedIso);
+      const hasMaxDist = params.maxDistanceMs !== undefined && Number.isFinite(params.maxDistanceMs);
+      const lowerBoundIso = hasMaxDist
+        ? new Date(Math.max(0, Math.min(8.64e15, requestedMs - params.maxDistanceMs!))).toISOString()
+        : null;
+      const upperBoundIso = hasMaxDist
+        ? new Date(Math.max(0, Math.min(8.64e15, requestedMs + params.maxDistanceMs!))).toISOString()
+        : null;
 
       const findSingle = (direction: "before" | "after"): Promise<PricePointRecord | null> => {
         return new Promise((resolve) => {
@@ -297,15 +312,12 @@ export class IndexedDbPriceStorage implements PriceStorage {
             const tx = db.transaction("price_points", "readonly");
             const store = tx.objectStore("price_points");
             if (scopeKey) {
-              const index = store.index("scope_timestamp");
               let range: IDBKeyRange;
-              if (params.maxDistanceMs !== undefined && Number.isFinite(params.maxDistanceMs)) {
+              if (lowerBoundIso !== null && upperBoundIso !== null) {
                 if (direction === "before") {
-                  const lowerIso = new Date(Math.max(0, requestedMs - params.maxDistanceMs)).toISOString();
-                  range = IDBKeyRange.bound([scopeKey, lowerIso], [scopeKey, requestedIso]);
+                  range = IDBKeyRange.bound([scopeKey, lowerBoundIso], [scopeKey, requestedIso]);
                 } else {
-                  const upperIso = new Date(requestedMs + params.maxDistanceMs).toISOString();
-                  range = IDBKeyRange.bound([scopeKey, requestedIso], [scopeKey, upperIso]);
+                  range = IDBKeyRange.bound([scopeKey, requestedIso], [scopeKey, upperBoundIso]);
                 }
               } else {
                 range =
@@ -315,7 +327,7 @@ export class IndexedDbPriceStorage implements PriceStorage {
               }
               const cursorDir = direction === "before" ? "prev" : "next";
 
-              const req = index.openCursor(range, cursorDir);
+              const req = store.openCursor(range, cursorDir);
               req.onsuccess = () => {
                 const cursor = req.result;
                 if (!cursor) return resolve(null);
@@ -324,16 +336,15 @@ export class IndexedDbPriceStorage implements PriceStorage {
               req.onerror = () => resolve(null);
             } else {
               // Prefix search on tokenKey across scopes: search timestamp index
+              // Collect ties at the winning timestamp so scope_key ASC ordering matches SQLite/Memory.
               const index = store.index("timestamp");
               const tokenPrefix = `${params.tokenKey}:`;
               let range: IDBKeyRange;
-              if (params.maxDistanceMs !== undefined && Number.isFinite(params.maxDistanceMs)) {
+              if (lowerBoundIso !== null && upperBoundIso !== null) {
                 if (direction === "before") {
-                  const lowerIso = new Date(Math.max(0, requestedMs - params.maxDistanceMs)).toISOString();
-                  range = IDBKeyRange.bound(lowerIso, requestedIso);
+                  range = IDBKeyRange.bound(lowerBoundIso, requestedIso);
                 } else {
-                  const upperIso = new Date(requestedMs + params.maxDistanceMs).toISOString();
-                  range = IDBKeyRange.bound(requestedIso, upperIso);
+                  range = IDBKeyRange.bound(requestedIso, upperBoundIso);
                 }
               } else {
                 range =
@@ -342,19 +353,24 @@ export class IndexedDbPriceStorage implements PriceStorage {
                     : IDBKeyRange.lowerBound(requestedIso);
               }
               const cursorDir = direction === "before" ? "prev" : "next";
+              let best: PricePointRecord | null = null;
 
               const req = index.openCursor(range, cursorDir);
               req.onsuccess = () => {
                 const cursor = req.result;
-                if (!cursor) return resolve(null);
+                if (!cursor) return resolve(best);
                 const val = cursor.value as PricePointRecord;
-                if (val.scope_key.startsWith(tokenPrefix)) {
-                  resolve(val);
-                } else {
-                  cursor.continue();
+                if (best && val.timestamp !== best.timestamp) {
+                  return resolve(best);
                 }
+                if (val.scope_key.startsWith(tokenPrefix) && (!intervalSuffix || val.scope_key.endsWith(intervalSuffix))) {
+                  if (!best || val.scope_key < best.scope_key) {
+                    best = val;
+                  }
+                }
+                cursor.continue();
               };
-              req.onerror = () => resolve(null);
+              req.onerror = () => resolve(best);
             }
           } catch {
             resolve(null);

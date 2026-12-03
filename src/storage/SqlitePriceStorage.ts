@@ -64,6 +64,8 @@ export class SqlitePriceStorage implements PriceStorage {
   private db: any = null;
   private dbExecutor: GenericSqlExecutor | null = null;
   private readonly externalExecutor: GenericSqlExecutor | null = null;
+  private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(options: SqliteStorageOptions = {}) {
     this.path = options.path ?? "./data/token-price.db";
@@ -78,11 +80,25 @@ export class SqlitePriceStorage implements PriceStorage {
   }
 
   async initialize(): Promise<void> {
+    if (this.initialized) return;
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = this.doInitialize().then(() => {
+      this.initialized = true;
+    });
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
+    }
+  }
+
+  private async doInitialize(): Promise<void> {
     if (this.externalExecutor) {
       try {
         await this.externalExecutor.exec(SQLITE_SCHEMA);
-      } catch (err: any) {
-        // Table might already exist
+      } catch (err) {
+        throw storageError("Failed to initialize external SQLite price storage.", err);
       }
       return;
     }
@@ -171,6 +187,7 @@ export class SqlitePriceStorage implements PriceStorage {
       this.db = null;
       this.dbExecutor = null;
     }
+    this.initialized = false;
   }
 
   readonly tokenSupport: TokenSupportStoreInterface = {
@@ -335,13 +352,17 @@ export class SqlitePriceStorage implements PriceStorage {
           ? { sql: "scope_key = ?", value: params.scopeKey }
           : params.exchange !== undefined && params.exchange !== null
           ? { sql: "scope_key = ?", value: `${params.tokenKey}:${params.exchange}:${params.market ?? ""}:${params.quote ?? ""}:${interval}` }
+          : params.interval
+          ? { sql: "scope_key LIKE ? ESCAPE '\\'", value: `${escapeSqlLike(params.tokenKey)}:%:${escapeSqlLike(params.interval)}` }
           : { sql: "scope_key LIKE ? || '%' ESCAPE '\\'", value: `${escapeSqlLike(params.tokenKey)}:` };
 
       const requestedIso = params.timestamp;
       const requestedMs = Date.parse(requestedIso);
       const hasMaxDist = params.maxDistanceMs !== undefined && Number.isFinite(params.maxDistanceMs);
-      const lowerIso = hasMaxDist ? new Date(Math.max(0, requestedMs - params.maxDistanceMs!)).toISOString() : null;
-      const upperIso = hasMaxDist ? new Date(requestedMs + params.maxDistanceMs!).toISOString() : null;
+      const lowerMs = hasMaxDist ? Math.max(0, Math.min(8.64e15, requestedMs - params.maxDistanceMs!)) : 0;
+      const upperMs = hasMaxDist ? Math.max(0, Math.min(8.64e15, requestedMs + params.maxDistanceMs!)) : 0;
+      const lowerIso = hasMaxDist ? new Date(lowerMs).toISOString() : null;
+      const upperIso = hasMaxDist ? new Date(upperMs).toISOString() : null;
 
       let before: PricePointRecord | undefined;
       if (params.direction !== "after") {

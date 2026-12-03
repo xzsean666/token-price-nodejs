@@ -3,8 +3,10 @@ import { createDefaultHttpTransport } from "../transport/defaultTransport";
 import { normalizeBaseTokenSymbol } from "../domain/priceOperations";
 import type { TokenSupportProvider, TokenSupportStatusMap } from "../domain/tokenSupportModels";
 import type { TokenSupportStoreInterface } from "../storage/PriceStorage";
+import { raceWithAbort } from "./TaskQueue";
 
 export const DEFAULT_NEGATIVE_SUPPORT_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+export type TokenSupportProbeStatus = "supported" | "unsupported" | "unknown";
 
 export interface TokenSupportServiceOptions {
   readonly transport?: HttpTransport | undefined;
@@ -12,6 +14,8 @@ export interface TokenSupportServiceOptions {
   readonly gateBaseUrl?: string | undefined;
   readonly allowInsecureHttp?: boolean | undefined;
   readonly negativeTtlMs?: number | undefined;
+  readonly probeTimeoutMs?: number | undefined;
+  readonly tokenAliases?: Readonly<Record<string, string>> | undefined;
 }
 
 export class TokenSupportService {
@@ -19,9 +23,12 @@ export class TokenSupportService {
   private readonly binanceBaseUrl: string;
   private readonly gateBaseUrl: string;
   private readonly negativeTtlMs: number;
+  private readonly probeTimeoutMs: number;
+  private readonly tokenAliases: Readonly<Record<string, string>>;
   private readonly cache = new Map<string, Map<TokenSupportProvider, { supported: boolean; updatedAtMs: number }>>();
-  private readonly inFlightProbes = new Map<string, Promise<boolean>>();
+  private readonly inFlightProbes = new Map<string, Promise<TokenSupportProbeStatus>>();
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
 
   constructor(
     private readonly store: TokenSupportStoreInterface,
@@ -40,19 +47,31 @@ export class TokenSupportService {
       "Gate",
     );
     this.negativeTtlMs = options.negativeTtlMs ?? DEFAULT_NEGATIVE_SUPPORT_TTL_MS;
+    this.probeTimeoutMs = Math.max(100, options.probeTimeoutMs ?? 1000);
+    this.tokenAliases = options.tokenAliases ?? {};
   }
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
-    const records = await this.store.loadAll();
-    const nowMs = Date.now();
-    for (const record of records) {
-      const updatedAtMs = Date.parse(record.updatedAt);
-      if (record.supported || !this.isNegativeExpired(updatedAtMs, nowMs)) {
-        this.setMemoryCache(record.token, record.provider, record.supported, Number.isFinite(updatedAtMs) ? updatedAtMs : nowMs);
+    if (this.initPromise) return this.initPromise;
+
+    this.initPromise = (async () => {
+      const records = await this.store.loadAll();
+      const nowMs = Date.now();
+      for (const record of records) {
+        const updatedAtMs = Date.parse(record.updatedAt);
+        if (record.supported || !this.isNegativeExpired(updatedAtMs, nowMs)) {
+          this.setMemoryCache(record.token, record.provider, record.supported, Number.isFinite(updatedAtMs) ? updatedAtMs : nowMs);
+        }
       }
+      this.initialized = true;
+    })();
+
+    try {
+      await this.initPromise;
+    } finally {
+      this.initPromise = null;
     }
-    this.initialized = true;
   }
 
   /**
@@ -92,15 +111,7 @@ export class TokenSupportService {
                     records.push({ token, provider: "binance", supported: true });
                   }
                 }
-                if (records.length > 0) {
-                  if (this.store.setBatch) {
-                    await this.store.setBatch(records);
-                  } else {
-                    for (const r of records) {
-                      this.store.set(r.token, r.provider, r.supported);
-                    }
-                  }
-                }
+                await this.persistBatch(records);
               }
             }
           } catch {
@@ -150,13 +161,24 @@ export class TokenSupportService {
 
   /**
    * Checks whether a specific provider supports the token.
-   * Checks: Memory -> Storage -> Upstream (with strict 1s timeout).
+   * Checks: Memory -> Storage -> Upstream (with singleflight coalescing).
    * Timeouts and uncertain responses are NOT cached to storage.
    */
   async isTokenSupported(token: string, provider: TokenSupportProvider, signal?: AbortSignal): Promise<boolean> {
+    return (await this.probeTokenSupport(token, provider, signal)) === "supported";
+  }
+
+  /**
+   * Probes token support and distinguishes definitive "unsupported" from transient "unknown" (timeout/5xx).
+   */
+  async probeTokenSupport(
+    token: string,
+    provider: TokenSupportProvider,
+    signal?: AbortSignal,
+  ): Promise<TokenSupportProbeStatus> {
     await this.initialize();
-    const cleanToken = normalizeBaseTokenSymbol(token);
-    if (!cleanToken) return false;
+    const cleanToken = normalizeBaseTokenSymbol(token, this.tokenAliases);
+    if (!cleanToken) return "unsupported";
 
     // 1. Check in-memory cache
     const nowMs = Date.now();
@@ -164,7 +186,7 @@ export class TokenSupportService {
     const cachedEntry = providerMap?.get(provider);
     if (cachedEntry !== undefined) {
       if (cachedEntry.supported || !this.isNegativeExpired(cachedEntry.updatedAtMs, nowMs)) {
-        return cachedEntry.supported;
+        return cachedEntry.supported ? "supported" : "unsupported";
       }
       providerMap!.delete(provider);
     }
@@ -175,26 +197,26 @@ export class TokenSupportService {
       const updatedAtMs = Date.parse(persisted.updatedAt);
       if (persisted.supported || !this.isNegativeExpired(updatedAtMs, nowMs)) {
         this.setMemoryCache(cleanToken, provider, persisted.supported, Number.isFinite(updatedAtMs) ? updatedAtMs : nowMs);
-        return persisted.supported;
+        return persisted.supported ? "supported" : "unsupported";
       }
     }
 
-    // 3. Probe upstream with 1s timeout and singleflight coalescing
+    // 3. Probe upstream with singleflight coalescing (isolated from per-caller AbortSignal)
     const probeKey = `${cleanToken}:${provider}`;
-    const inFlight = this.inFlightProbes.get(probeKey);
-    if (inFlight) return inFlight;
+    let probePromise = this.inFlightProbes.get(probeKey);
+    if (!probePromise) {
+      probePromise = (provider === "binance"
+        ? this.probeBinance(cleanToken)
+        : this.probeGate(cleanToken)
+      ).finally(() => {
+        if (this.inFlightProbes.get(probeKey) === probePromise) {
+          this.inFlightProbes.delete(probeKey);
+        }
+      });
+      this.inFlightProbes.set(probeKey, probePromise);
+    }
 
-    const probePromise = (provider === "binance"
-      ? this.probeBinance(cleanToken, signal)
-      : this.probeGate(cleanToken, signal)
-    ).finally(() => {
-      if (this.inFlightProbes.get(probeKey) === probePromise) {
-        this.inFlightProbes.delete(probeKey);
-      }
-    });
-
-    this.inFlightProbes.set(probeKey, probePromise);
-    return probePromise;
+    return raceWithAbort(probePromise, signal);
   }
 
   /**
@@ -219,14 +241,13 @@ export class TokenSupportService {
     return Object.freeze(result);
   }
 
-  private async probeBinance(token: string, signal?: AbortSignal): Promise<boolean> {
+  private async probeBinance(token: string): Promise<TokenSupportProbeStatus> {
     try {
       const response = await this.transport.request({
         method: "GET",
         url: `${this.binanceBaseUrl}/api/v3/exchangeInfo`,
         params: { symbol: `${token}USDT` },
-        timeoutMs: 1000,
-        ...(signal === undefined ? {} : { signal }),
+        timeoutMs: this.probeTimeoutMs,
       });
 
       if (response.status === 200 && response.body && typeof response.body === "object") {
@@ -241,35 +262,34 @@ export class TokenSupportService {
         const supported = market !== undefined;
         this.setMemoryCache(token, "binance", supported);
         await Promise.resolve(this.store.set(token, "binance", supported));
-        return supported;
+        return supported ? "supported" : "unsupported";
       }
 
       if (response.status === 400) {
         // Invalid symbol is a definitive negative answer
         this.setMemoryCache(token, "binance", false);
         await Promise.resolve(this.store.set(token, "binance", false));
-        return false;
+        return "unsupported";
       }
 
       // Any other status: uncertain, DO NOT save to storage
-      return false;
+      return "unknown";
     } catch (error: any) {
       if (error?.response?.status === 400 || error?.status === 400) {
         this.setMemoryCache(token, "binance", false);
         await Promise.resolve(this.store.set(token, "binance", false));
-        return false;
+        return "unsupported";
       }
-      return false;
+      return "unknown";
     }
   }
 
-  private async probeGate(token: string, signal?: AbortSignal): Promise<boolean> {
+  private async probeGate(token: string): Promise<TokenSupportProbeStatus> {
     try {
       const response = await this.transport.request({
         method: "GET",
         url: `${this.gateBaseUrl}/api/v4/spot/currency_pairs/${token}_USDT`,
-        timeoutMs: 1000,
-        ...(signal === undefined ? {} : { signal }),
+        timeoutMs: this.probeTimeoutMs,
       });
 
       if (response.status === 200 && response.body && typeof response.body === "object") {
@@ -277,23 +297,23 @@ export class TokenSupportService {
         const supported = pair.trade_status === "tradable";
         this.setMemoryCache(token, "gate", supported);
         await Promise.resolve(this.store.set(token, "gate", supported));
-        return supported;
+        return supported ? "supported" : "unsupported";
       }
 
       if (response.status === 404) {
         this.setMemoryCache(token, "gate", false);
         await Promise.resolve(this.store.set(token, "gate", false));
-        return false;
+        return "unsupported";
       }
 
-      return false;
+      return "unknown";
     } catch (error: any) {
       if (error?.response?.status === 404 || error?.status === 404) {
         this.setMemoryCache(token, "gate", false);
         await Promise.resolve(this.store.set(token, "gate", false));
-        return false;
+        return "unsupported";
       }
-      return false;
+      return "unknown";
     }
   }
 
@@ -315,5 +335,18 @@ export class TokenSupportService {
       this.cache.set(token, providerMap);
     }
     providerMap.set(provider, { supported, updatedAtMs });
+  }
+
+  private async persistBatch(
+    records: readonly { token: string; provider: TokenSupportProvider; supported: boolean }[],
+  ): Promise<void> {
+    if (records.length === 0) return;
+    if (this.store.setBatch) {
+      await this.store.setBatch(records);
+    } else {
+      for (const r of records) {
+        await Promise.resolve(this.store.set(r.token, r.provider, r.supported));
+      }
+    }
   }
 }

@@ -42,8 +42,14 @@ export class BinanceArchiveAdapter implements ArchiveProviderAdapter {
       const cols = trimmed.split(",");
       if (cols.length < 5) continue;
 
-      const timestamp = Number(cols[0]);
+      const rawTimestamp = Number(cols[0]);
       const close = cols[4];
+
+      // Normalize 16-digit microsecond timestamps (Binance spot archives from Jan 2025+) to milliseconds
+      const timestamp =
+        Number.isSafeInteger(rawTimestamp) && rawTimestamp >= 1e14
+          ? Math.trunc(rawTimestamp / 1000)
+          : rawTimestamp;
 
       // Validate numeric timestamp and price
       if (Number.isSafeInteger(timestamp) && timestamp > 0 && typeof close === "string") {

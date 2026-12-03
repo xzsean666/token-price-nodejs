@@ -113,8 +113,26 @@ export function chunkUtcDateRange(
   return result;
 }
 
-export function normalizeBaseTokenSymbol(token: string): string {
-  const clean = token.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+export function resolveTokenSymbolAlias(
+  token: string,
+  aliases: Readonly<Record<string, string>> = {},
+): string {
+  const trimmed = token.trim();
+  if (!trimmed) return "";
+  const lookup: Record<string, string> = { ...BUILTIN_TOKEN_ALIASES };
+  for (const [key, value] of Object.entries(aliases)) {
+    lookup[key.trim().toLowerCase()] = value;
+  }
+  const resolved = lookup[trimmed.toLowerCase()];
+  return resolved !== undefined ? resolved : trimmed;
+}
+
+export function normalizeBaseTokenSymbol(
+  token: string,
+  aliases: Readonly<Record<string, string>> = {},
+): string {
+  const resolved = resolveTokenSymbolAlias(token, aliases);
+  const clean = resolved.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
   return clean.endsWith("USDT") && clean.length > 4 ? clean.slice(0, -4) : clean;
 }
 

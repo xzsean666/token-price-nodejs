@@ -2,6 +2,10 @@ import { tokenPriceError } from "../domain/errors";
 
 export const MAX_DECOMPRESSED_BYTES = 50 * 1024 * 1024; // 50 MB maximum uncompressed size
 
+function canFallbackToNodeZlib(): boolean {
+  return typeof process !== "undefined" && Boolean(process.versions?.node);
+}
+
 /**
  * Decompresses Gzip data (used by Gate.io monthly archive csv.gz files).
  * Works isomorphically in Node.js 18+ and modern browsers using native DecompressionStream.
@@ -13,7 +17,10 @@ export async function decompressGzip(data: Uint8Array | ArrayBuffer): Promise<Ui
       return await runDecompressionStream("gzip", bytes);
     } catch (error: any) {
       if (error?.code === "INVALID_PROVIDER_RESPONSE") throw error;
-      // Continue to node:zlib fallback
+      if (!canFallbackToNodeZlib()) {
+        throw tokenPriceError("PROVIDER_UNAVAILABLE", "Failed to gunzip archive.", { cause: error });
+      }
+      // Continue to node:zlib fallback in Node.js
     }
   }
   return decompressWithNodeZlib("gunzip", bytes);
@@ -98,7 +105,10 @@ export async function decompressZipSingleFile(data: Uint8Array | ArrayBuffer): P
         return await runDecompressionStream("deflate-raw", compressedData);
       } catch (error: any) {
         if (error?.code === "INVALID_PROVIDER_RESPONSE") throw error;
-        // Continue to node:zlib fallback
+        if (!canFallbackToNodeZlib()) {
+          throw tokenPriceError("PROVIDER_UNAVAILABLE", "Failed to inflateRaw archive.", { cause: error });
+        }
+        // Continue to node:zlib fallback in Node.js
       }
     }
 
@@ -133,7 +143,7 @@ async function runDecompressionStream(format: "gzip" | "deflate-raw", bytes: Uin
       totalLength += value.byteLength;
       if (totalLength > MAX_DECOMPRESSED_BYTES) {
         await reader.cancel("Decompressed size limit exceeded").catch(() => undefined);
-        await ds.writable.abort("Decompressed size limit exceeded").catch(() => undefined);
+        await writer.abort("Decompressed size limit exceeded").catch(() => undefined);
         throw tokenPriceError("INVALID_PROVIDER_RESPONSE", "Decompressed archive exceeds maximum allowed size.");
       }
       chunks.push(value);

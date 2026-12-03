@@ -22,7 +22,7 @@
     "node": ">=20.0.0"
   },
   "scripts": {
-    "prepare": "tsup",
+    "prepare": "tsup && tsc --project tsconfig.build.json",
     "build": "tsup && tsc --project tsconfig.build.json",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",

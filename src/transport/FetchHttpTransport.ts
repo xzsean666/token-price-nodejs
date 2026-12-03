@@ -23,6 +23,10 @@ export class FetchHttpTransport implements HttpTransport {
       }
     }
 
+    if (req.signal?.aborted) {
+      throw tokenPriceError("REQUEST_ABORTED", "Fetch request was aborted.");
+    }
+
     let signal = req.signal;
     let timeoutId: any;
     let onAbort: (() => void) | undefined;
@@ -41,7 +45,14 @@ export class FetchHttpTransport implements HttpTransport {
       headers,
     };
     if (req.body !== undefined && req.body !== null) {
-      init.body = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
+      if (typeof req.body === "string") {
+        init.body = req.body;
+      } else {
+        if (!headers.has("content-type")) {
+          headers.set("content-type", "application/json");
+        }
+        init.body = JSON.stringify(req.body);
+      }
     }
     if (signal !== undefined) {
       init.signal = signal;
@@ -81,7 +92,10 @@ export class FetchHttpTransport implements HttpTransport {
         }
         throw tokenPriceError("REQUEST_ABORTED", "Fetch request was aborted.", { cause: error });
       }
-      throw tokenPriceError("PROVIDER_UNAVAILABLE", error.message || "Fetch network error.", { cause: error });
+      throw tokenPriceError("PROVIDER_UNAVAILABLE", error.message || "Fetch network error.", {
+        retryable: true,
+        cause: error,
+      });
     } finally {
       if (timeoutId) clearTimeout(timeoutId);
       if (req.signal && onAbort) {
