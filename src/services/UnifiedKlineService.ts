@@ -4,6 +4,7 @@ import type { KlineArchiveManager } from "../archive/KlineArchiveManager";
 import { KlineBinaryCodec } from "../archive/KlineBinaryCodec";
 import type { BinanceAdapter } from "../providers/binance/BinanceAdapter";
 import type { GateAdapter } from "../providers/gate/GateAdapter";
+import { classifyGateResponse } from "../providers/gate/gateErrors";
 import { TokenPriceError } from "../domain/errors";
 import { fetchBinanceFiveMinuteKlines } from "../providers/binance/binanceFiveMinute";
 import { normalizeApprovedBaseUrl, type HttpTransport } from "../transport/HttpTransport";
@@ -562,6 +563,9 @@ export class UnifiedKlineService {
             }
           }
         }
+      } else {
+        const failure = classifyGateResponse(res);
+        if (failure !== null) throw failure;
       }
     }
 

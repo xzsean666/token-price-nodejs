@@ -1,5 +1,5 @@
 import { createDefaultHttpTransport } from "../../transport/defaultTransport";
-import { parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
+import { normalizeApprovedBaseUrl, parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
 import { TokenPriceError } from "../../domain/errors";
 import type { TokenPriceProviderResult } from "../../domain/priceModels";
 import { addUtcDays, utcStartMilliseconds } from "../../domain/priceOperations";
@@ -27,7 +27,7 @@ export class GeckoTerminalAdapter implements TokenPriceProviderAdapter {
 
   constructor(options: GeckoTerminalAdapterOptions = {}) {
     this.transport = options.transport ?? createDefaultHttpTransport();
-    this.baseUrl = normalizeBaseUrl(options.baseUrl ?? GECKO_TERMINAL_BASE_URL, options.allowInsecureHttp ?? false);
+    this.baseUrl = normalizeApprovedBaseUrl(options.baseUrl ?? GECKO_TERMINAL_BASE_URL, options.allowInsecureHttp ?? false, "GeckoTerminal base");
     this.networks = Object.freeze([...(options.networks ?? ["eth", "bsc", "polygon_pos", "arbitrum", "base", "optimism"])]);
   }
 
@@ -127,14 +127,4 @@ export class GeckoTerminalAdapter implements TokenPriceProviderAdapter {
       );
     }
   }
-}
-
-function normalizeBaseUrl(value: string, allowInsecureHttp: boolean): string {
-  const parsed = new URL(value);
-  const loopback = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
-  const allowedProtocol = parsed.protocol === "https:" || (parsed.protocol === "http:" && (allowInsecureHttp || loopback));
-  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "" || !allowedProtocol) {
-    throw new Error("GeckoTerminal base URL must be an approved HTTP(S) URL.");
-  }
-  return value.replace(/\/$/, "");
 }

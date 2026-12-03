@@ -1,4 +1,5 @@
 import { tokenPriceError } from "./errors";
+import { parseTimestampMs } from "./priceOperations";
 
 export type BinanceKlineInterval =
   | "1s"
@@ -58,8 +59,8 @@ export function normalizeBinanceFiveMinuteKlineRequest(
   if (!symbol) {
     throw tokenPriceError("TOKEN_NOT_FOUND", "symbol is required.");
   }
-  const startMs = parseMs(request.start, "start");
-  const endMs = parseMs(request.end, "end");
+  const startMs = parseTimestampMs(request.start, "start");
+  const endMs = parseTimestampMs(request.end, "end");
   if (startMs >= endMs) {
     throw tokenPriceError("PRICE_RANGE_INVALID", "start must be strictly earlier than end.");
   }
@@ -70,20 +71,4 @@ export function normalizeBinanceFiveMinuteKlineRequest(
     endMs,
     ...(request.signal ? { signal: request.signal } : {}),
   };
-}
-
-function parseMs(value: number | string | Date, field: string): number {
-  if (value instanceof Date) return value.getTime();
-  if (typeof value === "number") {
-    if (!Number.isFinite(value) || value < 0) throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp for ${field}.`);
-    return Math.trunc(value);
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (/^\d+$/.test(trimmed)) return Number(trimmed);
-    const parsed = Date.parse(trimmed);
-    if (Number.isNaN(parsed)) throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp string for ${field}: "${value}".`);
-    return parsed;
-  }
-  throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp type for ${field}.`);
 }

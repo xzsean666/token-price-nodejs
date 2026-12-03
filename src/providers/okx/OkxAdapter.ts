@@ -1,8 +1,8 @@
 import { createDefaultHttpTransport } from "../../transport/defaultTransport";
-import { parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
+import { normalizeApprovedBaseUrl, parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
 import { TokenPriceError } from "../../domain/errors";
 import type { TokenPriceProviderResult } from "../../domain/priceModels";
-import { addUtcDays, utcStartMilliseconds } from "../../domain/priceOperations";
+import { addUtcDays, chunkUtcDateRange, utcStartMilliseconds } from "../../domain/priceOperations";
 import type { NormalizedTokenPriceRequest } from "../../domain/priceOperations";
 import type { PriceProviderAttemptContext, TokenPriceProviderAdapter } from "../TokenPriceProviderAdapter";
 import { classifyOkxEnvelope, classifyOkxResponse, normalizeOkxTransportError } from "./okxErrors";
@@ -25,7 +25,7 @@ export class OkxAdapter implements TokenPriceProviderAdapter {
 
   constructor(options: OkxAdapterOptions = {}) {
     this.transport = options.transport ?? createDefaultHttpTransport();
-    this.baseUrl = normalizeBaseUrl(options.baseUrl ?? OKX_SPOT_BASE_URL, options.allowInsecureHttp ?? false);
+    this.baseUrl = normalizeApprovedBaseUrl(options.baseUrl ?? OKX_SPOT_BASE_URL, options.allowInsecureHttp ?? false, "OKX base");
   }
 
   supports(): boolean {
@@ -51,7 +51,7 @@ export class OkxAdapter implements TokenPriceProviderAdapter {
     }
 
     const candleRows: unknown[] = [];
-    for (const [startDate, endDate] of chunks(request.resolvedRange.startDate, request.resolvedRange.endDate, CANDLE_CHUNK_DAYS)) {
+    for (const [startDate, endDate] of chunkUtcDateRange(request.resolvedRange.startDate, request.resolvedRange.endDate, CANDLE_CHUNK_DAYS)) {
       const candles = await this.envelope(
         "/api/v5/market/history-candles",
         {
@@ -123,23 +123,4 @@ export class OkxAdapter implements TokenPriceProviderAdapter {
       );
     }
   }
-}
-
-function chunks(startDate: string, endDate: string, length: number): readonly (readonly [string, string])[] {
-  const result: [string, string][] = [];
-  for (let start = startDate; start <= endDate; start = addUtcDays(start, length)) {
-    const end = addUtcDays(start, length - 1);
-    result.push([start, end < endDate ? end : endDate]);
-  }
-  return result;
-}
-
-function normalizeBaseUrl(value: string, allowInsecureHttp: boolean): string {
-  const parsed = new URL(value);
-  const loopback = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
-  const allowedProtocol = parsed.protocol === "https:" || (parsed.protocol === "http:" && (allowInsecureHttp || loopback));
-  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "" || !allowedProtocol) {
-    throw new Error("OKX base URL must be an approved HTTP(S) URL.");
-  }
-  return value.replace(/\/$/, "");
 }

@@ -1,4 +1,5 @@
 import { tokenPriceError } from "./errors";
+import { normalizeBaseTokenSymbol, parseTimestampMs } from "./priceOperations";
 
 export const KLINE_INTERVALS = [
   "1m",
@@ -49,14 +50,13 @@ export interface KlineResult {
 }
 
 export function normalizeKlineRequest(request: KlineRequest): NormalizedKlineRequest {
-  const cleanSymbol = request.baseSymbol.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-  if (!cleanSymbol) {
+  const baseSymbol = normalizeBaseTokenSymbol(request.baseSymbol);
+  if (!baseSymbol) {
     throw tokenPriceError("TOKEN_NOT_FOUND", "baseSymbol is required.");
   }
-  const baseSymbol = cleanSymbol.endsWith("USDT") && cleanSymbol.length > 4 ? cleanSymbol.slice(0, -4) : cleanSymbol;
 
-  const startMs = parseMs(request.start, "start");
-  const endMs = parseMs(request.end, "end");
+  const startMs = parseTimestampMs(request.start, "start");
+  const endMs = parseTimestampMs(request.end, "end");
 
   if (startMs >= endMs) {
     throw tokenPriceError("PRICE_RANGE_INVALID", "start must be strictly earlier than end.");
@@ -69,32 +69,4 @@ export function normalizeKlineRequest(request: KlineRequest): NormalizedKlineReq
     endMs,
     ...(request.signal ? { signal: request.signal } : {}),
   };
-}
-
-function parseMs(value: number | string | Date, field: string): number {
-  if (value instanceof Date) {
-    return value.getTime();
-  }
-  if (typeof value === "number") {
-    if (!Number.isFinite(value) || value < 0) {
-      throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp for ${field}.`);
-    }
-    return Math.trunc(value);
-  }
-  if (typeof value === "string") {
-    const trimmed = value.trim();
-    if (/^\d+$/.test(trimmed)) {
-      const parsed = Number(trimmed);
-      if (!Number.isFinite(parsed) || parsed < 0) {
-        throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp for ${field}.`);
-      }
-      return parsed;
-    }
-    const parsedDate = Date.parse(trimmed);
-    if (Number.isNaN(parsedDate)) {
-      throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp string for ${field}: "${value}".`);
-    }
-    return parsedDate;
-  }
-  throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp type for ${field}.`);
 }

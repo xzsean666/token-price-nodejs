@@ -62,6 +62,7 @@ export class SqlitePriceStorage implements PriceStorage {
   private readonly path: string;
   private readonly busyTimeoutMs: number;
   private db: any = null;
+  private dbExecutor: GenericSqlExecutor | null = null;
   private readonly externalExecutor: GenericSqlExecutor | null = null;
 
   constructor(options: SqliteStorageOptions = {}) {
@@ -117,16 +118,22 @@ export class SqlitePriceStorage implements PriceStorage {
         }
       }
       this.db.exec(SQLITE_SCHEMA);
+      this.dbExecutor = this.createDbExecutor();
     } catch (error) {
       this.db = null;
+      this.dbExecutor = null;
       throw storageError("Failed to initialize SQLite price storage.", error);
     }
   }
 
   private getExecutor(): GenericSqlExecutor {
     if (this.externalExecutor) return this.externalExecutor;
-    if (!this.db) throw storageError("SQLite price storage is not initialized.");
-    return {
+    if (!this.db || !this.dbExecutor) throw storageError("SQLite price storage is not initialized.");
+    return this.dbExecutor;
+  }
+
+  private createDbExecutor(): GenericSqlExecutor {
+    const executor: GenericSqlExecutor = {
       exec: (sql: string) => this.db.exec(sql),
       get: (sql: string, params?: any[]) => {
         const stmt = this.db.prepare(sql);
@@ -144,7 +151,7 @@ export class SqlitePriceStorage implements PriceStorage {
       transaction: async (fn) => {
         this.db.exec("BEGIN IMMEDIATE");
         try {
-          const res = await fn(this.getExecutor());
+          const res = await fn(executor);
           this.db.exec("COMMIT");
           return res;
         } catch (e) {
@@ -155,12 +162,14 @@ export class SqlitePriceStorage implements PriceStorage {
         }
       },
     };
+    return executor;
   }
 
   async close(): Promise<void> {
     if (this.db) {
       this.db.close();
       this.db = null;
+      this.dbExecutor = null;
     }
   }
 

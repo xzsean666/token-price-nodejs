@@ -1,5 +1,6 @@
 import { normalizeApprovedBaseUrl, type HttpTransport } from "../transport/HttpTransport";
 import { createDefaultHttpTransport } from "../transport/defaultTransport";
+import { normalizeBaseTokenSymbol } from "../domain/priceOperations";
 import type { TokenSupportProvider, TokenSupportStatusMap } from "../domain/tokenSupportModels";
 import type { TokenSupportStoreInterface } from "../storage/PriceStorage";
 
@@ -154,7 +155,7 @@ export class TokenSupportService {
    */
   async isTokenSupported(token: string, provider: TokenSupportProvider, signal?: AbortSignal): Promise<boolean> {
     await this.initialize();
-    const cleanToken = normalizeToken(token);
+    const cleanToken = normalizeBaseTokenSymbol(token);
     if (!cleanToken) return false;
 
     // 1. Check in-memory cache
@@ -315,12 +316,4 @@ export class TokenSupportService {
     }
     providerMap.set(provider, { supported, updatedAtMs });
   }
-}
-
-function normalizeToken(token: string): string {
-  const cleaned = token.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
-  if (cleaned.endsWith("USDT") && cleaned.length > 4) {
-    return cleaned.slice(0, -4);
-  }
-  return cleaned;
 }

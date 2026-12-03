@@ -6,7 +6,7 @@ import type {
   TokenPriceProviderFailureCode,
   TokenPriceProviderResult,
 } from "../domain/priceModels";
-import type { NormalizedTokenPriceRequest } from "../domain/priceOperations";
+import { generateUuid, type NormalizedTokenPriceRequest } from "../domain/priceOperations";
 import type { PriceProxyLease, TokenPriceProviderAdapter } from "../providers/TokenPriceProviderAdapter";
 
 const MAX_PROVIDER_ATTEMPTS = 3;
@@ -62,7 +62,7 @@ export class PriceRequestExecutor {
           }, ms);
           signal?.addEventListener("abort", onAbort, { once: true });
         }));
-    this.correlationIdFactory = options.correlationIdFactory ?? defaultUuid;
+    this.correlationIdFactory = options.correlationIdFactory ?? generateUuid;
   }
 
   async execute(
@@ -207,17 +207,6 @@ export class PriceRequestExecutor {
       })
     );
   }
-}
-
-function defaultUuid(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === "x" ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
 }
 
 function normalizeAttemptFailure(error: unknown, provider: string, signal: AbortSignal | undefined): TokenPriceError {

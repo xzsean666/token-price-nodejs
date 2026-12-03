@@ -1,4 +1,5 @@
 import type { KlinePoint } from "../domain/klineModels";
+import { normalizeBaseTokenSymbol } from "../domain/priceOperations";
 import { KlineBinaryCodec } from "./KlineBinaryCodec";
 import type { ArchiveProviderAdapter } from "./ArchiveProviderAdapter";
 import { BinanceArchiveAdapter } from "./BinanceArchiveAdapter";
@@ -84,8 +85,7 @@ export class KlineArchiveManager {
       });
     }
 
-    const cleanSymbol = symbol.toUpperCase().replace(/[^A-Z0-9]/g, "");
-    const baseSymbol = cleanSymbol.endsWith("USDT") && cleanSymbol.length > 4 ? cleanSymbol.slice(0, -4) : cleanSymbol;
+    const baseSymbol = normalizeBaseTokenSymbol(symbol);
     const mm = String(month).padStart(2, "0");
     const cacheKey = `${provider}/${baseSymbol}/${interval}/${year}-${mm}`;
 
@@ -271,6 +271,10 @@ export class KlineArchiveManager {
       await this.storage.archiveCache.setArchive(cacheKey, data).catch(() => undefined);
     } else {
       this.fallbackMemoryCache.set(cacheKey, data);
+      if (this.fallbackMemoryCache.size > 64) {
+        const oldestKey = this.fallbackMemoryCache.keys().next().value;
+        if (oldestKey !== undefined) this.fallbackMemoryCache.delete(oldestKey);
+      }
     }
   }
 

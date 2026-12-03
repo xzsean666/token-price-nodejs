@@ -1,8 +1,8 @@
 import { createDefaultHttpTransport } from "../../transport/defaultTransport";
-import { parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
+import { normalizeApprovedBaseUrl, parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
 import { TokenPriceError } from "../../domain/errors";
 import type { TokenPriceProviderResult } from "../../domain/priceModels";
-import { addUtcDays, utcStartMilliseconds } from "../../domain/priceOperations";
+import { addUtcDays, chunkUtcDateRange, utcStartMilliseconds } from "../../domain/priceOperations";
 import type { NormalizedTokenPriceRequest } from "../../domain/priceOperations";
 import type { PriceProviderAttemptContext, TokenPriceProviderAdapter } from "../TokenPriceProviderAdapter";
 import { classifyCoinbaseResponse, normalizeCoinbaseTransportError } from "./coinbaseErrors";
@@ -25,7 +25,7 @@ export class CoinbaseAdapter implements TokenPriceProviderAdapter {
 
   constructor(options: CoinbaseAdapterOptions = {}) {
     this.transport = options.transport ?? createDefaultHttpTransport();
-    this.baseUrl = normalizeBaseUrl(options.baseUrl ?? COINBASE_EXCHANGE_BASE_URL, options.allowInsecureHttp ?? false);
+    this.baseUrl = normalizeApprovedBaseUrl(options.baseUrl ?? COINBASE_EXCHANGE_BASE_URL, options.allowInsecureHttp ?? false, "Coinbase base");
   }
 
   supports(): boolean {
@@ -60,7 +60,7 @@ export class CoinbaseAdapter implements TokenPriceProviderAdapter {
     }
 
     const rows: CoinbaseCandle[] = [];
-    for (const [startDate, endDate] of chunks(
+    for (const [startDate, endDate] of chunkUtcDateRange(
       request.resolvedRange.startDate,
       request.resolvedRange.endDate,
       CANDLE_CHUNK_DAYS,
@@ -129,23 +129,4 @@ export class CoinbaseAdapter implements TokenPriceProviderAdapter {
       );
     }
   }
-}
-
-function chunks(startDate: string, endDate: string, length: number): readonly (readonly [string, string])[] {
-  const result: [string, string][] = [];
-  for (let start = startDate; start <= endDate; start = addUtcDays(start, length)) {
-    const end = addUtcDays(start, length - 1);
-    result.push([start, end < endDate ? end : endDate]);
-  }
-  return result;
-}
-
-function normalizeBaseUrl(value: string, allowInsecureHttp: boolean): string {
-  const parsed = new URL(value);
-  const loopback = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
-  const allowedProtocol = parsed.protocol === "https:" || (parsed.protocol === "http:" && (allowInsecureHttp || loopback));
-  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "" || !allowedProtocol) {
-    throw new Error("Coinbase base URL must be an approved HTTP(S) URL.");
-  }
-  return value.replace(/\/$/, "");
 }

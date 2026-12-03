@@ -1,6 +1,6 @@
 import { TokenPriceError } from "../../domain/errors";
 import type { HttpResponse } from "../../transport/HttpTransport";
-import { isHttpTransportError } from "../../transport/HttpTransport";
+import { normalizeProviderTransportError } from "../providerUtils";
 
 export function classifyOkxResponse(response: HttpResponse): TokenPriceError | null {
   if (response.status >= 200 && response.status < 300) return null;
@@ -11,16 +11,7 @@ export function classifyOkxResponse(response: HttpResponse): TokenPriceError | n
 }
 
 export function normalizeOkxTransportError(value: unknown): TokenPriceError | null {
-  if (!isHttpTransportError(value)) return null;
-  const message =
-    value.code === "REQUEST_TIMEOUT"
-      ? "OKX request timed out."
-      : value.code === "PROXY_ERROR"
-        ? "OKX request failed at the proxy boundary."
-        : value.code === "REQUEST_ABORTED"
-          ? "OKX request was aborted."
-          : "OKX network request failed.";
-  return error(value.code as any, message, value.retryable);
+  return normalizeProviderTransportError("okx", "OKX", value);
 }
 
 export function classifyOkxEnvelope(code: string, message: string | undefined): TokenPriceError | null {

@@ -1,4 +1,5 @@
 import type { KlinePoint } from "../domain/klineModels";
+import { formatDecimalPrice } from "../domain/priceOperations";
 
 export const KLINE_RECORD_SIZE = 16; // 8 bytes timestamp_ms (UInt64LE) + 8 bytes price_usd (DoubleLE)
 
@@ -59,7 +60,7 @@ export class KlineBinaryCodec {
       const priceNum = view.getFloat64(offset + 8, true);
       points[i] = {
         timestamp,
-        priceUsd: formatPrice(priceNum),
+        priceUsd: formatDecimalPrice(priceNum),
       };
     }
 
@@ -130,7 +131,7 @@ export class KlineBinaryCodec {
     const priceNum = view.getFloat64(offset + 8, true);
     return {
       timestamp,
-      priceUsd: formatPrice(priceNum),
+      priceUsd: formatDecimalPrice(priceNum),
     };
   }
 
@@ -151,11 +152,4 @@ export class KlineBinaryCodec {
     }
     return low;
   }
-}
-
-function formatPrice(value: number): string {
-  if (!Number.isFinite(value) || value <= 0) return "0";
-  const str = String(value);
-  if (!str.includes("e") && !str.includes("E")) return str;
-  return value.toFixed(18).replace(/\.?0+$/, "");
 }

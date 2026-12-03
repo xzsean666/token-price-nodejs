@@ -9,7 +9,7 @@ import type {
 } from "../domain/priceSyncModels";
 import type { BinanceAdapter } from "../providers/binance/BinanceAdapter";
 import type { TokenPriceProviderAdapter } from "../providers/TokenPriceProviderAdapter";
-import { normalizeTokenPriceHistoryRequest } from "../domain/priceOperations";
+import { formatDecimalPrice, generateUuid, normalizeTokenPriceHistoryRequest } from "../domain/priceOperations";
 import type { PriceStorage, PriceSyncStoreInterface } from "../storage/PriceStorage";
 import { SqlitePriceStorage, type GenericSqlExecutor } from "../storage/SqlitePriceStorage";
 
@@ -317,7 +317,7 @@ export class PriceSyncService {
       pointsWritten: count,
       hasNext,
       provider: planned.exchange,
-      runId: defaultUuid(),
+      runId: generateUuid(),
     };
   }
 
@@ -353,9 +353,7 @@ export class PriceSyncService {
 
 function extractValidPrice(value: unknown): string | null {
   if (typeof value === "number") {
-    if (!Number.isFinite(value) || value < 0) return null;
-    const str = String(value);
-    return str.includes("e") || str.includes("E") ? value.toFixed(18).replace(/\.?0+$/, "") : str;
+    return Number.isFinite(value) && value > 0 ? formatDecimalPrice(value) : value === 0 ? "0" : null;
   }
   if (typeof value !== "string") return null;
   const trimmed = value.trim();
@@ -363,7 +361,7 @@ function extractValidPrice(value: unknown): string | null {
   if (/^(?:0|[1-9]\d*)(?:\.\d+)?[eE][+-]?\d+$/.test(trimmed)) {
     const num = Number(trimmed);
     if (Number.isFinite(num) && num >= 0) {
-      return num === 0 ? "0" : num.toFixed(18).replace(/\.?0+$/, "");
+      return num === 0 ? "0" : formatDecimalPrice(num);
     }
   }
   return null;
@@ -392,15 +390,4 @@ function parseScope(scope: string): { exchange: string | null; market: string | 
   const parts = scope.split(":");
   if (parts.length < 5) return null;
   return { exchange: parts[1] || null, market: parts[2] || null, quote: parts[3] || null };
-}
-
-function defaultUuid(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return crypto.randomUUID();
-  }
-  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
-    const r = (Math.random() * 16) | 0;
-    const v = c === "x" ? r : (r & 0x3) | 0x8;
-    return v.toString(16);
-  });
 }

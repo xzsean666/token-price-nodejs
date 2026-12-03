@@ -1,10 +1,11 @@
 import { createDefaultHttpTransport } from "../../transport/defaultTransport";
-import { parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
+import { normalizeApprovedBaseUrl, parseHttpProxyUrl, type HttpTransport } from "../../transport/HttpTransport";
 import { TokenPriceError } from "../../domain/errors";
 import type { TokenPriceProviderResult } from "../../domain/priceModels";
-import { addUtcDays, utcStartMilliseconds } from "../../domain/priceOperations";
+import { addUtcDays, chunkUtcDateRange, utcStartMilliseconds } from "../../domain/priceOperations";
 import type { NormalizedTokenPriceRequest } from "../../domain/priceOperations";
 import type { PriceProviderAttemptContext, TokenPriceProviderAdapter } from "../TokenPriceProviderAdapter";
+import { orderedRoundRobinEndpoints } from "../providerUtils";
 import { classifyGateResponse, normalizeGateTransportError } from "./gateErrors";
 import { gateResult, mapGateCandles } from "./gateMapper";
 import { gateCandlesSchema, gateCurrencyPairSchema } from "./gateSchemas";
@@ -36,7 +37,7 @@ export class GateAdapter implements TokenPriceProviderAdapter {
       options.baseUrls ??
       (options.baseUrl ? [options.baseUrl] : envEndpoints.length > 0 ? envEndpoints : GATE_SPOT_ENDPOINTS);
     this.baseUrls = Object.freeze([
-      ...new Set(configured.map((value) => normalizeBaseUrl(value, options.allowInsecureHttp ?? false))),
+      ...new Set(configured.map((value) => normalizeApprovedBaseUrl(value, options.allowInsecureHttp ?? false, "Gate base"))),
     ]);
     if (this.baseUrls.length === 0) throw new Error("Gate endpoint pool is empty.");
   }
@@ -65,7 +66,7 @@ export class GateAdapter implements TokenPriceProviderAdapter {
 
     // 2. Fetch daily candlesticks in chunks
     const rows: unknown[] = [];
-    for (const [startDate, endDate] of chunks(
+    for (const [startDate, endDate] of chunkUtcDateRange(
       request.resolvedRange.startDate,
       request.resolvedRange.endDate,
       CANDLE_CHUNK_DAYS,
@@ -147,26 +148,6 @@ export class GateAdapter implements TokenPriceProviderAdapter {
   }
 
   private orderedEndpoints(): readonly string[] {
-    const start = this.nextEndpointIndex++ % this.baseUrls.length;
-    return Object.freeze(this.baseUrls.map((_, index) => this.baseUrls[(start + index) % this.baseUrls.length]!));
+    return orderedRoundRobinEndpoints(this.baseUrls, this.nextEndpointIndex++);
   }
-}
-
-function chunks(startDate: string, endDate: string, length: number): readonly (readonly [string, string])[] {
-  const result: [string, string][] = [];
-  for (let start = startDate; start <= endDate; start = addUtcDays(start, length)) {
-    const end = addUtcDays(start, length - 1);
-    result.push([start, end < endDate ? end : endDate]);
-  }
-  return result;
-}
-
-function normalizeBaseUrl(value: string, allowInsecureHttp: boolean): string {
-  const parsed = new URL(value);
-  const loopback = parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1";
-  const allowedProtocol = parsed.protocol === "https:" || (parsed.protocol === "http:" && (allowInsecureHttp || loopback));
-  if (parsed.username !== "" || parsed.password !== "" || parsed.search !== "" || parsed.hash !== "" || !allowedProtocol) {
-    throw new Error("Gate base URL must be an approved HTTP(S) URL.");
-  }
-  return value.replace(/\/$/, "");
 }

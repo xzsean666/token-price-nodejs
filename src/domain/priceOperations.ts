@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { invalidRequest } from "./errors";
+import { invalidRequest, tokenPriceError } from "./errors";
 import type { ResolvedTokenPriceRange } from "./priceModels";
 
 export type TokenPriceRange =
@@ -98,6 +98,74 @@ export function datesInclusive(startDate: string, endDate: string): string[] {
     result.push(value);
   }
   return result;
+}
+
+export function chunkUtcDateRange(
+  startDate: string,
+  endDate: string,
+  length: number,
+): readonly (readonly [string, string])[] {
+  const result: [string, string][] = [];
+  for (let start = startDate; start <= endDate; start = addUtcDays(start, length)) {
+    const end = addUtcDays(start, length - 1);
+    result.push([start, end < endDate ? end : endDate]);
+  }
+  return result;
+}
+
+export function normalizeBaseTokenSymbol(token: string): string {
+  const clean = token.trim().toUpperCase().replace(/[^A-Z0-9]/g, "");
+  return clean.endsWith("USDT") && clean.length > 4 ? clean.slice(0, -4) : clean;
+}
+
+export function parseTimestampMs(value: number | string | Date, field: string = "timestamp"): number {
+  if (value instanceof Date) {
+    const ms = value.getTime();
+    if (!Number.isFinite(ms) || ms < 0) {
+      throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp for ${field}.`);
+    }
+    return ms;
+  }
+  if (typeof value === "number") {
+    if (!Number.isFinite(value) || value < 0) {
+      throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp for ${field}.`);
+    }
+    return Math.trunc(value);
+  }
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number(trimmed);
+      if (!Number.isSafeInteger(parsed) || parsed < 0) {
+        throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp for ${field}.`);
+      }
+      return parsed;
+    }
+    const parsedDate = Date.parse(trimmed);
+    if (Number.isNaN(parsedDate)) {
+      throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp string for ${field}: "${value}".`);
+    }
+    return parsedDate;
+  }
+  throw tokenPriceError("PRICE_RANGE_INVALID", `Invalid timestamp type for ${field}.`);
+}
+
+export function formatDecimalPrice(value: number): string {
+  if (!Number.isFinite(value) || value <= 0) return "0";
+  const str = String(value);
+  if (!str.includes("e") && !str.includes("E")) return str;
+  return value.toFixed(18).replace(/\.?0+$/, "");
+}
+
+export function generateUuid(): string {
+  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
+    return crypto.randomUUID();
+  }
+  return "xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx".replace(/[xy]/g, (c) => {
+    const r = (Math.random() * 16) | 0;
+    const v = c === "x" ? r : (r & 0x3) | 0x8;
+    return v.toString(16);
+  });
 }
 
 export function isDecimalString(value: string): boolean {
